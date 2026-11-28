@@ -45,6 +45,7 @@ The [games table](../dm/games/README.md#games) lists every title the app knows a
 | [Pokémon Legends: Arceus](../dm/games/01001F5010DFA000/README.md) | 1.1.1 | `01001F5010DFA000` |
 | [Dying Light: Platinum Edition](../dm/games/01008C8012920000/README.md) | 1.0.5 (base) | `01008C8012920000` |
 | [Super Mario Bros. Wonder](../dm/games/010015100B514000/README.md) | 1.2.1 | `010015100B514000` |
+| [DRAGON QUEST XI S: Echoes of an Elusive Age – Definitive Edition](../dm/games/01006C300E9F0000/README.md) | 1.0.4 | `01006C300E9F0000` |
 
 ## Licence and credits
 
