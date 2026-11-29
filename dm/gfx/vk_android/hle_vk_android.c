@@ -30,10 +30,17 @@ static void dv_resume_rp(VkCommandBuffer cb);
 static int dv_is_swap_image(VkImage img);
 static int dv_is_swap_view(VkImageView v);
 static int dv_is_swap_fb(VkFramebuffer f);
+static int dv_is_efb_fb(VkFramebuffer f);
 static VkImageView dv_swap_view[256]; static int dv_nview;
+static VkImageView dv_view_img[512]; static VkImage dv_view_image[512]; static VkFormat dv_view_fmt[512]; static int dv_nviewall;
+static VkImage dv_efb_img; static uint32_t dv_efb_w, dv_efb_h; static VkFormat dv_efb_fmt;
+static VkFramebuffer dv_efb_fb[16]; static int dv_nefb;
 static VkFramebuffer dv_swap_fb[64]; static int dv_nfb;
 static int dv_is_swap_view(VkImageView v) { for (int i = 0; i < dv_nview; i++) if (dv_swap_view[i] == v) return 1; return 0; }
 static int dv_is_swap_fb(VkFramebuffer f) { for (int i = 0; i < dv_nfb; i++) if (dv_swap_fb[i] == f) return 1; return 0; }
+static VkImage dv_img_of_view(VkImageView v) { for (int i = 0; i < dv_nviewall; i++) if (dv_view_img[i] == v) return dv_view_image[i]; return VK_NULL_HANDLE; }
+static VkFormat dv_fmt_of_view(VkImageView v) { for (int i = 0; i < dv_nviewall; i++) if (dv_view_img[i] == v) return dv_view_fmt[i]; return VK_FORMAT_UNDEFINED; }
+static int dv_is_efb_fb(VkFramebuffer f) { for (int i = 0; i < dv_nefb; i++) if (dv_efb_fb[i] == f) return 1; return 0; }
 
 #define VK(name, ret, ...) HLE(#name, ret, hk_##name, __VA_ARGS__)
 #define STUB(name, ret, ...) VK(name, ret, __VA_ARGS__) { (void)dv_on(); DVRED("direct vk: %s not implemented", #name); return (ret)0; }
@@ -296,7 +303,10 @@ VK(vkCreateImageView, VkResult, VkDevice d, const VkImageViewCreateInfo *ci, con
     if (getenv("DM_VK_LOG")) VLOG("ImageView of %p swap=%d format=%d", (void *)(uintptr_t)ci->image, sw, ci->format);
     VkImageViewCreateInfo c = *ci; c.pNext = NULL;
     VkResult r = vk.vkCreateImageView(V.dev, &c, NULL, out);
-    if (r == VK_SUCCESS && sw && dv_nview < 256) dv_swap_view[dv_nview++] = *out;
+    if (r == VK_SUCCESS) {
+        if (sw && dv_nview < 256) dv_swap_view[dv_nview++] = *out;
+        if (dv_nviewall < 512) { dv_view_img[dv_nviewall] = *out; dv_view_image[dv_nviewall] = ci->image; dv_view_fmt[dv_nviewall] = ci->format; dv_nviewall++; }
+    }
     return r;
 }
 VK(vkDestroyImageView, void, VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyImageView(V.dev, v, NULL); }
@@ -417,10 +427,18 @@ VK(vkDestroyRenderPass, void, VkDevice d, VkRenderPass p, const VkAllocationCall
 VK(vkCreateFramebuffer, VkResult, VkDevice d, const VkFramebufferCreateInfo *ci, const VkAllocationCallbacks *a, VkFramebuffer *out) {
     (void)d; (void)a;
     int sw = ci->attachmentCount && ci->pAttachments && dv_is_swap_view(ci->pAttachments[0]);
+    if (ci->attachmentCount >= 2 && ci->pAttachments) {   // the game's colour+depth EFB: the picture is in attachment 0
+        VkImage im = dv_img_of_view(ci->pAttachments[0]);
+        if (im && !dv_is_swap_image(im)) {
+            dv_efb_img = im; dv_efb_w = ci->width; dv_efb_h = ci->height; dv_efb_fmt = dv_fmt_of_view(ci->pAttachments[0]);
+            if (getenv("DM_VK_LOG")) VLOG("EFB candidate image %p %ux%u format %d", (void *)(uintptr_t)im, dv_efb_w, dv_efb_h, dv_efb_fmt);
+        }
+    }
     if (getenv("DM_VK_LOG")) VLOG("Framebuffer %u attachments %ux%u swap=%d", ci->attachmentCount, ci->width, ci->height, sw);
     VkFramebufferCreateInfo c = *ci; c.pNext = NULL;
     VkResult r = vk.vkCreateFramebuffer(V.dev, &c, NULL, out);
     if (r == VK_SUCCESS && sw && dv_nfb < 64) dv_swap_fb[dv_nfb++] = *out;
+    if (r == VK_SUCCESS && ci->attachmentCount >= 2 && dv_nefb < 16) dv_efb_fb[dv_nefb++] = *out;
     return r;
 }
 VK(vkDestroyFramebuffer, void, VkDevice d, VkFramebuffer f, const VkAllocationCallbacks *a) { (void)d; (void)a; NEED_V(vkDestroyFramebuffer); p_vkDestroyFramebuffer(V.dev, f, NULL); }
@@ -486,7 +504,7 @@ static void dv_resume_rp(VkCommandBuffer cb) {
     }
 }
 VK(vkCmdBeginRenderPass, void, VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents contents) {
-    if (getenv("DM_VK_LOG")) VLOG("CmdBeginRenderPass fb=%p swapfb=%d", (void *)(uintptr_t)bi->framebuffer, dv_is_swap_fb(bi->framebuffer));
+    if (getenv("DM_VK_LOG")) VLOG("CmdBeginRenderPass fb=%p swapfb=%d efbfb=%d", (void *)(uintptr_t)bi->framebuffer, dv_is_swap_fb(bi->framebuffer), dv_is_efb_fb(bi->framebuffer));
     dv_open_rp(cb, bi);
     VkRenderPassBeginInfo c = *bi; c.pNext = NULL; NEED_V(vkCmdBeginRenderPass); p_vkCmdBeginRenderPass(cb, &c, contents);
 }
@@ -607,6 +625,45 @@ static int dv_is_swap_image(VkImage img) {
 }
 // Hagi never reaches its own vkQueuePresentKHR hook in this bring-up: it blocks on the next real acquire instead. Drive
 // the shared swapchain from the host at the display rate with the last image the game drew into.
+static VkCommandPool g_bpool; static VkCommandBuffer g_bcb; static VkFence g_bfence; static VkSemaphore g_bacq, g_bsig;
+static void dv_blit_init(void) {
+    if (g_bcb) return;
+    VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = V.qf};
+    if (vk.vkCreateCommandPool(V.dev, &pi, NULL, &g_bpool)) return;
+    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_bpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    if (vk.vkAllocateCommandBuffers(V.dev, &ai, &g_bcb)) return;
+    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
+    VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    vk.vkCreateFence(V.dev, &fi, NULL, &g_bfence); vk.vkCreateSemaphore(V.dev, &sci, NULL, &g_bacq); vk.vkCreateSemaphore(V.dev, &sci, NULL, &g_bsig);
+}
+static void dv_present_blit(uint32_t idx) {
+    dv_blit_init();
+    if (!g_bcb || !dv_efb_img || !g_swap) return;
+    pthread_mutex_lock(&V.qmu);
+    vk.vkWaitForFences(V.dev, 1, &g_bfence, VK_TRUE, 1000000000ull); vk.vkResetFences(V.dev, 1, &g_bfence);
+    vk.vkResetCommandBuffer(g_bcb, 0);
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vk.vkBeginCommandBuffer(g_bcb, &bi);
+    VkImageMemoryBarrier b[2] = {
+        {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, V.qf, V.qf, dv_efb_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
+        {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, V.qf, V.qf, g_img[idx], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
+    };
+    vk.vkCmdPipelineBarrier(g_bcb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, b);
+    VkImageBlit r = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {dv_efb_w, dv_efb_h, 1}},
+                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {g_w, g_h, 1}}};
+    vk.vkCmdBlitImage(g_bcb, dv_efb_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r, VK_FILTER_LINEAR);
+    VkImageMemoryBarrier done = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, V.qf, V.qf, g_img[idx], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vk.vkCmdPipelineBarrier(g_bcb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &done);
+    vk.vkEndCommandBuffer(g_bcb);
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_bacq, .pWaitDstStageMask = (VkPipelineStageFlags[]){VK_PIPELINE_STAGE_TRANSFER_BIT},
+                       .commandBufferCount = 1, .pCommandBuffers = &g_bcb, .signalSemaphoreCount = 1, .pSignalSemaphores = &g_bsig};
+    VkResult sr = vk.vkQueueSubmit(V.q, 1, &si, g_bfence);
+    pthread_mutex_unlock(&V.qmu);
+    static int n; if ((n++ % 100) == 0) VLOG("blit submit %p -> %d", (void *)(uintptr_t)dv_efb_img, sr);
+}
 static void dv_sync_swap(void) {
     uint64_t sw = vka_swap();
     if (!sw || (VkSwapchainKHR)(uintptr_t)sw == g_swap) return;
@@ -621,11 +678,14 @@ static void *dv_present_thread(void *arg) {
         usleep(16000);
         dv_sync_swap();
         if (!g_swap || !g_nimg) continue;
+        dv_blit_init();
         uint32_t idx = 0;
-        VkResult ar = vk.vkAcquireNextImageKHR(V.dev, g_swap, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &idx);
+        VkResult ar = vk.vkAcquireNextImageKHR(V.dev, g_swap, 0, g_bacq, VK_NULL_HANDLE, &idx);
         if (ar != VK_SUCCESS) continue;   // no image released yet; try again next frame
         g_last_idx = idx;
-        VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1, .pSwapchains = &g_swap, .pImageIndices = &idx};
+        dv_present_blit(idx);   // blit the game's EFB into this swapchain image
+        VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1, .pSwapchains = &g_swap, .pImageIndices = &idx,
+                               .waitSemaphoreCount = 1, .pWaitSemaphores = &g_bsig};
         pthread_mutex_lock(&V.qmu);
         VkResult pr = vk.vkQueuePresentKHR(V.q, &pi);
         pthread_mutex_unlock(&V.qmu);
