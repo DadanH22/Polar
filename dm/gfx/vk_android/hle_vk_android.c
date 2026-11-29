@@ -591,6 +591,7 @@ VK(vkWaitForFences, VkResult, VkDevice d, uint32_t n, const VkFence *f, VkBool32
         unsigned sig = 0;
         for (uint32_t i = 0; i < n; i++) {
             VkResult sr = vk.vkGetFenceStatus(V.dev, f[i]);
+            if (getenv("DM_VK_LOG") && i == 0) { static unsigned poll; if ((poll++ % 200) == 0) VLOG("fence poll %p -> %d", (void *)(uintptr_t)f[i], sr); }
             if (sr == VK_SUCCESS) sig++;
             else if (sr == VK_ERROR_DEVICE_LOST) return sr;
         }
