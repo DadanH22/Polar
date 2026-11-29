@@ -35,9 +35,13 @@ static const struct { int name, nslot, malloc_, try_malloc, realloc_, try_reallo
     [UE5_6] = { 26, 32, 6, 7, 8, 9, 10, 13, 14, { 15, 16, 17, 18, 19, 23 } },   // Trim, the four TLS cache calls, DumpAllocatorStats
     [UE3] = { -1, 25, 4, 0, 5, 0, 6, 3, 20, { 13, 21, 22 }, true },   // the TLS cache flush and setup, Trim
 };
-static const struct { const char *build, *what; int layout; uint64_t obj, vtable, cut; uint32_t cut_insn; } k_ue[] = {   // cut_insn: the instruction the cut leaves
+static const struct { const char *build, *what; int layout; uint64_t obj, vtable, cut; uint32_t cut_insn; bool gate; } k_ue[] = {   // cut_insn: the instruction the cut leaves
     // Batman: Arkham Knight 1.0.5: the allocator object (main+0x51818c0, bss), its vtable (main+0x329a408, 25 slots), the cut (main+0x192ec14: a branch past the inlined constructor)
-    { "feae83dc9e9fb34c77d0a62f1fa9ae9f", "Batman: Arkham Knight 1.0.5", UE3, 0x51818c0, 0x329a408, 0x192ec14, 0x140004a4 },
+    { "feae83dc9e9fb34c77d0a62f1fa9ae9f", "Batman: Arkham Knight 1.0.5", UE3, 0x51818c0, 0x329a408, 0x192ec14, 0x140004a4, false },
+    // Outlast 1.0.1: GMalloc's 8-byte object is allocated at run time, so the host vtable goes in at the OBS on the GMalloc store (x0 = the object).
+    // Its UE3 vtable is main+0x2a71840 (25 slots); the cut removes the guest's vtable store at main+0xb6f93c. Its GMalloc dispatch calls Malloc at vptr+0x10
+    // (Batman's at +0x20), so the object's vptr is the host table past its two leading destructor slots.
+    { "c3d46bb3c7059db1b2127371f6603ddd", "Outlast: Bundle of Terror 1.0.1", UE3, 0, 0x2a71840, 0xb6f93c, 0xd503201f, true },
 };
 enum { NSLOT = 32 };
 
@@ -98,7 +102,6 @@ static bool m_GetAllocationSize32(void *self, void *p, uint32_t *out) { (void)se
 static void m_Nothing(void *self) { (void)self; }   // Trim (its bool argument is ignored), the thread-local cache setup and teardown, DumpAllocatorStats
 static void *g_vt[NSLOT];
 static const char *g_what;
-
 // Observation gate OBS_UE_MALLOC, on the cut constructor call: the object in the register the gate number's upper bits name (x0), before anything calls it
 static void obj_made(uint64_t *regs, int param) {
     *(void **)(uintptr_t)regs[param] = g_vt;
@@ -170,8 +173,23 @@ void dm_ue_malloc_install(void) {
         for (int k = 0; k < (int)(sizeof k_ue / sizeof k_ue[0]); k++) if (!strcmp(m->build_id, k_ue[k].build)) {
             if (*(uint32_t *)(b + k_ue[k].cut) != (k_ue[k].cut_insn ? k_ue[k].cut_insn : 0xd503201f)) { LOG("[RED] %s: main is rewritten without the allocator cut (its patches.py): Unreal's own allocator runs", k_ue[k].what); return; }
             fill(b + k_ue[k].vtable, k_ue[k].layout, k_ue[k].what);
-            *(void **)(b + k_ue[k].obj) = g_vt;
-            LOG("%s: Unreal's allocator (main+%#llx) runs on a host malloc zone", k_ue[k].what, (unsigned long long)k_ue[k].obj);
+            // Outlast's UE3 build has a different FMalloc slot order from Batman's: its dispatchers call Malloc at
+            // vptr+0x10, Realloc at +0x18, Free at +0x20 and QuantizeSize at +0x28 (slots 2,3,4,5), not 4,5,6,3.
+            if (k_ue[k].gate && k_lay[k_ue[k].layout].size32) {
+                // Workarounds (open): the 8-byte host object has none of the guest allocator's fields a destructor
+                // would read, and two game call sites reach slots 0 and 7 that are not part of its allocator interface.
+                g_vt[0] = (void *)m_Nothing; g_vt[1] = (void *)m_Nothing; g_vt[7] = (void *)m_Nothing;
+                g_vt[2] = (void *)m_Malloc32; g_vt[3] = (void *)m_Realloc32;
+                g_vt[4] = (void *)m_Free; g_vt[5] = (void *)m_QuantizeSize32;
+            }
+            if (k_ue[k].gate) {
+                // Install runs before the pack's gate table is registered, so gate_obs_present is false here; the gate fires later, after registration.
+                gate_obs_set(OBS_UE_MALLOC, obj_made);
+                LOG("%s: Unreal's allocator runs on a host malloc zone (object installed at the GMalloc gate)", k_ue[k].what);
+            } else {
+                *(void **)(b + k_ue[k].obj) = g_vt;
+                LOG("%s: Unreal's allocator (main+%#llx) runs on a host malloc zone", k_ue[k].what, (unsigned long long)k_ue[k].obj);
+            }
         }
     }
 }

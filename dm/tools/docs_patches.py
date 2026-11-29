@@ -115,6 +115,10 @@ HOST_BINDING = [
      'blocked': 'one version of each game on hand'}),
     ('k_ue', '', 'feae83dc9e9fb34c77d0a62f1fa9ae9f', {'what': "UE3's GMalloc setup skipped, the host allocator in (hle_uemalloc.c)", 'now': 'build', 'goal': 'game', 'purpose': 'address space',
      'why': "UE3 inlines the allocator's constructor into the GMalloc setup and has its own vtable layout (25 slots, 32-bit sizes), so the Unreal 4/5 discovery does not apply"}),
+    ('k_ue', '', 'c3d46bb3c7059db1b2127371f6603ddd', {'what': "Outlast's UE3 GMalloc vtable store cut and the host allocator in (hle_uemalloc.c)", 'now': 'build', 'goal': 'game', 'purpose': 'address space',
+     'why': "UE3's 25-slot vtable has no Binned3 name for the engine-wide discovery (ue_malloc.py), and the 8-byte GMalloc object is allocated at run time, so the host installs its vtable at the observation gate on the GMalloc store"}),
+    ('', '', '9f834fc45b7849a9472b28f7167698f1', {'what': "Outlast's SDK 4.4.1 alignment assert trap cut", 'now': 'build', 'goal': 'game', 'purpose': 'bring-up',
+     'why': "the misaligned pointer's cause is not known; the caller already handles a null return, so the trap returns instead"}),
     ('k_nier_dr', '', '', {'what': "NieR's frame interval and dynamic-resolution floor at fixed addresses", 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
      'checked': "both releases' mains, where these rows were found; the global main's sites mapped into ASTRAL CHAIN and Bayonetta 1-3 (2026-11-09)",
      'why': "the game's own display object; the Asian release's function is the global one's 0x13c0 further on, so the rewriter's function match could give the host both releases' "

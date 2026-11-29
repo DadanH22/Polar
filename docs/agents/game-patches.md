@@ -35,9 +35,11 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | interval controller: the lower bound and the GPU-time path | frame rate | gap | judgement | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | sead::GameFrameworkNx's interval controller in this build; Tears of the Kingdom shares sead but not this code |
 | `build` → `game` | job pool wake-up | race | gap | judgement | 1 | [FINAL FANTASY TACTICS - The Ivalice Chronicles](../../dm/games/010038B015560000/README.md) | a lost wake-up in the game's own job pool, not a host or SDK difference |
 | `build` → `game` | malloc region 60 GB → 4 GB and its first arena | address space | gap | judgement | 1 | [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md) | Monolith's own allocator; its constants span two functions (a multi-function rule). The cause, an iPhone's address space, is a platform limit |
+| `build` → `game` | Outlast's UE3 GMalloc vtable store cut and the host allocator in (hle_uemalloc.c) | address space | gap | judgement | 1 | [Outlast: Bundle of Terror](../../dm/games/01008D4007A1E000/README.md) | UE3's 25-slot vtable has no Binned3 name for the engine-wide discovery (ue_malloc.py), and the 8-byte GMalloc object is allocated at run time, so the host installs its vtable at the observation gate on the GMalloc store |
 | `build` → `game` | PhysX completion task release | race | gap | judgement | 1 | [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md) | a lifetime race in the game's own completion task (its release slot serves this one vtable) |
 | `build` → `game` | render intervals, the forced-interval flag and the render-wait timeout | frame rate | gap | judgement | 1 | [Fire Emblem: Three Houses](../../dm/games/010055D009F78000/README.md) | the game's own tables, flag and timeout |
 | `build` → `game` | task ring push and pop barriers | race | gap | judgement | 1 | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | a data race in the game's own task ring |
+| `build` → `game` | UE3's GMalloc setup cut and the host allocator in (hle_uemalloc.c) | address space | gap | judgement | 1 | [Outlast: Bundle of Terror](../../dm/games/01008D4007A1E000/README.md) | Outlast inlines the allocator setup into one function and its UE3 vtable has no Binned3 name for the engine-wide discovery (ue_malloc.py) |
 | `build` → `game` | UE3's GMalloc setup skipped, the host allocator in (hle_uemalloc.c) | address space | gap | judgement | 1 | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | UE3 inlines the allocator's constructor into the GMalloc setup and has its own vtable layout (25 slots, 32-bit sizes), so the Unreal 4/5 discovery does not apply |
 | `build` → `game` | unused 272-byte slot pool: 4,194,304 → 65,536 slots | address space | gap | judgement | 1 | [Mario + Rabbids® Sparks of Hope](../../dm/games/0100317013770000/README.md) | Sparks of Hope's own init (Kingdom Battle has none) |
 | `build` → `sdk` | VammManager node area and alignment, SDK 4.4.0 (9de92bad) | address space | blocked: one game ships it | judgement | 2 | [sdk_patches.py](../../dm/tools/sdk_patches.py) | an older implementation no rule covers (its large regions aligned to 32 MB, not the rules' 2 MB); a rule once a second game ships it |
@@ -119,6 +121,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](#nierautomata-the-end-of-yorha-edition-010056b015fe8000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
 | [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](#nierautomata-the-end-of-yorha-edition-0100b8e016f76000) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
 | [Ori and the Will of the Wisps](#ori-and-the-will-of-the-wisps) | 0 | 0 | 10 | 0 | 0 | `build` → `engine` |
+| [Outlast: Bundle of Terror](#outlast-bundle-of-terror) | 5 | 1 | 0 | 0 | 1 | `build` → `game` ×2 |
 | [Paper Mario: The Thousand-Year Door](#paper-mario-the-thousand-year-door) | 1 | 0 | 1 | 0 | 0 | `build` → `game` |
 | [Persona 5 Royal](#persona-5-royal) | 0 | 0 | 0 | 0 | 1 | `build` → `game` |
 | [Persona 5 Strikers](#persona-5-strikers) | 0 | 0 | 0 | 1 | 0 | `game` |
@@ -622,6 +625,22 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - stub `+0x353c0`: Unity's constant-buffer table: look up a member (main thread) on the shared device under the registry mutex
   - stub `+0x35510`: Unity's constant-buffer table: write a buffer's values (render thread) on the shared device under the registry mutex
 
+### Outlast: Bundle of Terror
+
+[Outlast: Bundle of Terror](../../dm/games/01008D4007A1E000/README.md), `01008D4007A1E000`, [patches.py](../../dm/games/01008D4007A1E000/patches.py).
+
+- **`build` → `game`**, address space, gap, judgement: UE3's GMalloc setup cut and the host allocator in (hle_uemalloc.c). Outlast inlines the allocator setup into one function and its UE3 vtable has no Binned3 name for the engine-wide discovery (ue_malloc.py)
+- **`build` → `game`**, address space, gap, judgement: Outlast's UE3 GMalloc vtable store cut and the host allocator in (hle_uemalloc.c). UE3's 25-slot vtable has no Binned3 name for the engine-wide discovery (ue_malloc.py), and the 8-byte GMalloc object is allocated at run time, so the host installs its vtable at the observation gate on the GMalloc store
+
+- **1.0.1 `main`** `c3d46bb3…` ([patches.py:12](../../dm/games/01008D4007A1E000/patches.py#L12))
+  - cut `+0xb6f93c`: UE3 allocator: str x8, [x0] (guest vtable into the GMalloc object) → nop; the host installs its own at the gate
+  - cut `+0xb498e0`: null render object: ldr x8, [x8, #8] → mov x8, xzr (workaround, open)
+  - cut `+0xb498e4`: null render object: ldr x1, [x8, #0x18] → mov x1, xzr (workaround, open)
+  - cut `+0xb498fc`: null render object: ldr x4, [x8] → mov x4, xzr (workaround, open)
+  - cut `+0xb49910`: null render object: br x4 → ret (workaround, open)
+  - gate 21 at `+0xb6f948`: GMalloc setup: str x0, [x8] stores the 8-byte allocator object; x0 is the object (hle_uemalloc.c obj_made)
+  - host [hle_uemalloc.c:44](../../dm/host/hle_uemalloc.c#L44): Unreal's allocator on a host malloc zone
+
 ### Paper Mario: The Thousand-Year Door
 
 [Paper Mario: The Thousand-Year Door](../../dm/games/0100ECD018EBE000/README.md), `0100ECD018EBE000`, [patches.py](../../dm/games/0100ECD018EBE000/patches.py).
@@ -940,7 +959,9 @@ Cuts of Nintendo SDK `sdk` builds ([sdk_patches.py](../../dm/tools/sdk_patches.p
 - **`sdk`**, address space, at goal, checked: 20 registered builds rewritten byte-identical with the rules alone, 2026-10-29 and 2026-10-30; the 2 MB alignment on every sdk build on the drive, 2026-10-30: node area 1 GB → 62 MB and regions of 4 MB and more aligned to 2 MB, as SDK 20: the SDK-wide rules. One rule per reviewed implementation; every sdk build without CUTS gets them
 - **`build` → `sdk`**, address space, blocked: one game ships it, judgement: VammManager node area and alignment, SDK 4.4.0 (9de92bad). An older implementation no rule covers (its large regions aligned to 32 MB, not the rules' 2 MB); a rule once a second game ships it
 
-- **sdk** `9de92bad…` ([sdk_patches.py:9](../../dm/tools/sdk_patches.py#L9)): Axiom Verge 1.0.3, Mario + Rabbids Kingdom Battle 1.9.589692
+- **sdk** `9f834fc4…` ([sdk_patches.py:7](../../dm/tools/sdk_patches.py#L7)): Outlast: Bundle of Terror 1.0.1
+  - cut `+0x81d14`: SDK alignment assert trap → ret (workaround, open)
+- **sdk** `9de92bad…` ([sdk_patches.py:15](../../dm/tools/sdk_patches.py#L15)): Axiom Verge 1.0.3, Mario + Rabbids Kingdom Battle 1.9.589692
   - cut `+0x93dfc`: VammManager node area limit: 1 GB to 64 MB
   - cut `+0x93e8c`: VammManager occupied node area: 1 GB to 64 MB
   - cut `+0x93fe0`: AllocateAddressRegion: align regions of 1 GB and more to 32 MB

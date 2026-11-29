@@ -1,6 +1,12 @@
 # The rewriter's patches of Nintendo SDK module builds (sdk), which several games can ship: dm/tools/patch_nso.py applies those of a module's NSO build ID, whatever the game.
 # A patch of a game's own module (main) goes in its profile's patches.py (dm/games/<id>/patches.py). CUTS as described in patch_nso.py ("Registered patches")
 CUTS = {
+  # Outlast: Bundle of Terror 1.0.1, SDK 4.4.1: an alignment assert traps with brk at sdk+0x81d14 while its PhysX
+  # NROs load. Workaround (open): what makes the pointer misaligned is not known; the caller already handles a null
+  # return, so let the trap return instead.
+  '9f834fc45b7849a9472b28f7167698f1': [
+    (0x81d14, 'fedeffe7', 'c0035fd6', 'SDK alignment assert trap → ret (workaround, open)'),
+  ],
   # Kingdom Battle 1.9.589692, SDK 4.4.0: the older VammManager reserves a
   # full 1 GB node area (constructor +0x93dd8, occupied range +0x93e98).
   # Snowdrop's compact 3 GB region follows its small metadata reservation;
