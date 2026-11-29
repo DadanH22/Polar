@@ -70,6 +70,12 @@ class OodleNeedTest(unittest.TestCase):
                 self.assertTrue(self.needed({'main.patched.bin': ''}, {'game.tsv': body}))
         self.assertFalse(self.needed({'main.patched.bin': ''}, {'game.tsv': 'name\tTest\nromfs_marker\tdata.bin\n'}))
 
+    def test_dragon_quest_legacy_paks(self):
+        """DRAGON QUEST XI S's real profile names its .pak, so the phone's Prepare starts the game's own LZ5 decoder"""
+        body = (REPO / 'dm/games/01006C300E9F0000/game.tsv').read_text()
+        self.assertIn('.pak', body)
+        self.assertTrue(self.needed({'main.patched.bin': ''}, {'game.tsv': body}))
+
 
 if __name__ == '__main__':
     unittest.main()

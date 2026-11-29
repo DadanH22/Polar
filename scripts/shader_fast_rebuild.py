@@ -35,6 +35,7 @@ import pack_dump  # noqa: E402
 import vk_android_delta as delta  # noqa: E402
 
 OOZ_BUILD_SH = REPO / 'dm/third_party/ooz/build.sh'
+LIZARD_BUILD_SH = REPO / 'dm/third_party/lizard/build.sh'
 
 VK = delta.VK
 STAGE_NAME = {
@@ -703,12 +704,38 @@ def build_ooz(out_path: Path) -> tuple[bool, str]:
     return ok, msg.strip() or f'build.sh exited with {r.returncode}'
 
 
+def find_lz5(work_dir: Path | None = None) -> Path | None:
+    """Locate the LZ5 worker built by dm/third_party/lizard/build.sh for legacy Unreal paks."""
+    env_p = os.environ.get('DM_LZ5_DECODER', '').strip()
+    if env_p and Path(env_p).is_file():
+        return Path(env_p)
+    exe = 'lz5unoodle.exe' if os.name == 'nt' else 'lz5unoodle'
+    if work_dir:
+        cand = work_dir / 'tools' / exe
+        if cand.is_file(): return cand
+    which_p = shutil.which(exe)
+    return Path(which_p) if which_p else None
+
+
+def build_lz5(out_path: Path) -> tuple[bool, str]:
+    """Build the lizard/LZ5 decoding worker via its build.sh."""
+    if os.name == 'nt':
+        return False, 'Building lz5unoodle via build.sh is not supported natively on Windows; browse an existing lz5unoodle.exe or set DM_LZ5_DECODER.'
+    if not LIZARD_BUILD_SH.is_file():
+        return False, f'Missing {LIZARD_BUILD_SH}'
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(['sh', str(LIZARD_BUILD_SH), str(out_path)], capture_output=True, text=True, errors='replace')
+    msg = (r.stdout or '') + (r.stderr or '')
+    return r.returncode == 0 and out_path.is_file(), msg.strip() or f'build.sh exited with {r.returncode}'
+
+
 def build_pack_command(
     ctx: GameContext,
     threads: int,
     version: int | None = None,
     keep_code: bool = False,
     ooz_path: str | Path | None = None,
+    lz5_path: str | Path | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build command for scripts/pack_android.py (handles first-time split, code rewrite, shader build, pack.tsv)."""
     if not ctx.game_source:
@@ -719,6 +746,10 @@ def build_pack_command(
         env['DM_OODLE_OOZ'] = str(ooz_path)
     else:
         env.pop('DM_OODLE_OOZ', None)
+    if lz5_path:
+        env['DM_LZ5_DECODER'] = str(lz5_path)
+    else:
+        env.pop('DM_LZ5_DECODER', None)
     cmd = [sys.executable, str(PACK_ANDROID), str(ctx.game_source), '--out', str(ctx.pack_dir), '-J', str(max(1, threads))]
     if version is not None:
         cmd += ['--version', str(version)]

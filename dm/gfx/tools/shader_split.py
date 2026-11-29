@@ -2671,6 +2671,8 @@ def smash_arc_shaders(path, rel, ents, out):
             if len(out) == n and b'\x91\x68\x86\x19' in b: out.extend(glslc_shaders(b, label, need=False))
 
 _OODLE = None
+_LZ5 = None
+_ASK = None
 class _HostLog:
     """The phone's :oodle service writes the host's stdout/stderr to DM_OODLE_ANDROID_LOG; the socket has no stderr pipe."""
     def __init__(self, path): self.path = path
@@ -2690,38 +2692,55 @@ class _SockPipe:
         self.stdin = sock.makefile('wb')
         self.stdout = sock.makefile('rb')
 
+def _lz5_stream(comp):
+    """LZ5 v2 blocks start with a level byte 10..49 (0x0a..0x31); ooz's own header test accepts 0x0c and 0x2c in that range, so leave those to it."""
+    return bool(comp) and 10 <= comp[0] <= 49 and comp[0] not in (0x0c, 0x2c)
+
+def _start_decoder(argv, err):
+    return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=dict(os.environ, DM_OODLE_SERVE='1'))
+
 def oodle_ask(comp, n):
     """The game's own decoder: OodleLZ_Decompress (Trinity's packs are Oodle Mermaid, Pokémon Legends: Arceus's GFPAK entries Oodle Kraken, and Oodle is linked into main), or LZ5_decompress_safe (DRAGON QUEST XI S's legacy Unreal paks):
     one Mac host per worker process in its tool mode (dm/host/hle_oodle.c, DM_OODLE_SERVE), fed over a pipe. DM_OODLE_HOST = the host, DM_OODLE_MODULES = the rewritten modules it loads
-    (the NSP script sets both for a game with Trinity packs, Oodle PKZ or GFPAK entries, or legacy Unreal paks, profile_guess.py shader_sources). → (the decoded bytes or None, the host is gone)"""
-    global _OODLE
-    if _OODLE is None:
-        import tempfile
-        sock_name = os.environ.get('DM_OODLE_ANDROID_SOCKET')
-        host, mods = os.environ.get('DM_OODLE_HOST'), os.environ.get('DM_OODLE_MODULES')
-        ooz = os.environ.get('DM_OODLE_OOZ')   # a PC builder with no Mac host: the open-source ooz worker (dm/third_party/ooz), not the game's own decoder
-        if sock_name:
-            import socket, time
-            s = None
-            for _ in range(200):
-                try:
-                    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    c.connect('\0' + sock_name)
-                    s = c
-                    break
-                except OSError:
-                    time.sleep(0.05)
-            if s is None:
-                red(f'cannot connect to Android Oodle service socket {sock_name} (see the work folder\'s logs/oodle.log)')
-            err = _HostLog(os.environ.get('DM_OODLE_ANDROID_LOG', ''))
-            _OODLE = (_SockPipe(s), err)
-        else:
+    (the NSP script sets both for a game with Trinity packs, Oodle PKZ or GFPAK entries, or legacy Unreal paks, profile_guess.py shader_sources). On a PC/Linux builder with no Mac host,
+    DM_OODLE_OOZ (dm/third_party/ooz) answers Oodle and DM_LZ5_DECODER (dm/third_party/lizard) answers LZ5. The phone uses the same socket for both. → (decoded bytes or None, the host is gone)"""
+    global _OODLE, _LZ5, _ASK
+    import tempfile
+    if _lz5_stream(comp) and not os.environ.get('DM_OODLE_ANDROID_SOCKET'):
+        if _LZ5 is None:
+            exe = os.environ.get('DM_LZ5_DECODER')
+            if not exe: red('LZ5-compressed game files: set DM_LZ5_DECODER (build dm/third_party/lizard/build.sh), or prepare on the device with the game\'s own decoder')
             err = tempfile.TemporaryFile()
-            if ooz: argv = [ooz]
-            elif not host or not mods: red('Oodle- or LZ5-compressed game files: set DM_OODLE_HOST (the Mac host, make -C dm/host GAME=<id> dmhost) and DM_OODLE_MODULES (the rewritten modules) to decode them with the game\'s own decoder, or DM_OODLE_OOZ (the ooz worker)')
-            else: argv = [host, mods]
-            _OODLE = (subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=dict(os.environ, DM_OODLE_SERVE='1')), err)
-    p, err = _OODLE
+            _LZ5 = (_start_decoder([exe], err), err)
+        p, err = _LZ5
+    else:
+        if _OODLE is None:
+            sock_name = os.environ.get('DM_OODLE_ANDROID_SOCKET')
+            host, mods = os.environ.get('DM_OODLE_HOST'), os.environ.get('DM_OODLE_MODULES')
+            ooz = os.environ.get('DM_OODLE_OOZ')   # a PC builder with no Mac host: the open-source ooz worker (dm/third_party/ooz), not the game's own decoder
+            if sock_name:
+                import socket, time
+                s = None
+                for _ in range(200):
+                    try:
+                        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        c.connect('\0' + sock_name)
+                        s = c
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+                if s is None:
+                    red(f'cannot connect to Android Oodle service socket {sock_name} (see the work folder\'s logs/oodle.log)')
+                err = _HostLog(os.environ.get('DM_OODLE_ANDROID_LOG', ''))
+                _OODLE = (_SockPipe(s), err)
+            else:
+                err = tempfile.TemporaryFile()
+                if ooz: argv = [ooz]
+                elif not host or not mods: red('Oodle- or LZ5-compressed game files: set DM_OODLE_HOST (the Mac host, make -C dm/host GAME=<id> dmhost) and DM_OODLE_MODULES (the rewritten modules) to decode them with the game\'s own decoder, or DM_OODLE_OOZ (the ooz worker) and DM_LZ5_DECODER (the LZ5 worker)')
+                else: argv = [host, mods]
+                _OODLE = (_start_decoder(argv, err), err)
+        p, err = _OODLE
+    _ASK = (p, err)
     try:
         p.stdin.write(struct.pack('<QQ', len(comp), n)); p.stdin.write(comp); p.stdin.flush()
         got = struct.unpack('<Q', p.stdout.read(8))[0]
@@ -2729,13 +2748,14 @@ def oodle_ask(comp, n):
     if got == n: return p.stdout.read(n), False
     return None, got != 0   # 0: the decoder refused the stream, and the host goes on
 
-def oodle_said():   # what the host wrote so far
-    assert _OODLE
-    _OODLE[1].seek(0)
-    return _OODLE[1].read().decode(errors='replace')
+def oodle_said():   # what the last decoder wrote so far
+    assert _ASK
+    _ASK[1].seek(0)
+    return _ASK[1].read().decode(errors='replace')
 
 def oodle_red(comp, n) -> NoReturn:
-    red(f'the game\'s decoder in the Mac host failed on a {len(comp)} → {n} byte stream; ---- host output ----\n' + oodle_said()[-3000:])
+    what = 'the LZ5 decoder (DM_LZ5_DECODER)' if _ASK is _LZ5 else 'the game\'s decoder in the Mac host'
+    red(f'{what} failed on a {len(comp)} → {n} byte stream; ---- host output ----\n' + oodle_said()[-3000:])
 
 def oodle(comp, n):
     s, _ = oodle_ask(comp, n)

@@ -704,10 +704,10 @@ def ooz_split_checked(ooz, g, tmp, ver=None):
     lost, more = sorted((want - have) - may_lack(g, ver)), sorted(have - want)
     if lost or more:
         eg = lambda ks: f' (e.g. {", ".join(ks[:3])})' if ks else ''
-        raise Error(f'the shaders decoded with the ooz Oodle decoder ({ooz}, DM_OODLE_OOZ) are not the profile\'s: {len(lost)} of the {len(want)} keys in its shader_map.tsv '
+        raise Error(f'the shaders decoded with the PC decoders (ooz {ooz}, DM_OODLE_OOZ; LZ5 DM_LZ5_DECODER) are not the profile\'s: {len(lost)} of the {len(want)} keys in its shader_map.tsv '
                     f'are missing{eg(lost)} and {len(more)} are not in it{eg(more)}. Either the game files are of another version than the profile\'s, or ooz decoded a stream '
                     f'wrongly; its output is not used. Decode with the game\'s own Oodle on a Mac (DM_UE_SHADERS) or on the device (the split is in {tmp})')
-    print(f'shaders: decoded with the ooz worker ({ooz}); checked: the split has all {len(want & have):,} of the profile\'s shader keys'
+    print(f'shaders: decoded with the PC workers ({ooz}); checked: the split has all {len(want & have):,} of the profile\'s shader keys'
           + (f' it can have ({len(want - have)} belong to another build)' if want - have else '') + ' and no other', flush=True)
 
 
@@ -723,9 +723,18 @@ def split_shaders(a, g, vdir, pkg, parts=None, aoc=(), nros=None):   # parts: th
     ooz = os.environ.get('DM_OODLE_OOZ', '')
     if ooz and not (g.dir / 'shader_map.tsv').is_file():
         raise Error(f'DM_OODLE_OOZ is set ({ooz}), and the profile {g.id} has no shader_map.tsv to check the ooz decoder\'s output against: this game\'s shaders are not decoded with it')
+    # A PC builder needs both decoders: ooz (dm/third_party/ooz) for Oodle, and lz5unoodle (dm/third_party/lizard) for
+    # legacy Unreal paks whose method 3 is LZ5 (DRAGON QUEST XI S). Find the worker beside unoodle in the work folder unless set.
+    lz5 = os.environ.get('DM_LZ5_DECODER', '')
+    if ooz and not lz5:
+        cand = pkg.parent.parent / 'tools' / ('lz5unoodle.exe' if WINDOWS else 'lz5unoodle')
+        if cand.is_file(): lz5 = str(cand)
+        else:
+            lz5 = shutil.which('lz5unoodle') or ''
     # DM_UE_DECODE makes shader_split.py decode Unreal archives on this PC with the ooz worker (dm/third_party/ooz); the folders are beside the other shader work
     env = child_env(DM_GAME=g.id, DM_SPLIT_TARGETED='1', **({'DM_NRO_DIR': str(nros)} if nros else {}),
-                    **({'DM_UE_DECODE': str(pkg.parent / 'ue_shaders')} if ooz else {}))
+                    **({'DM_UE_DECODE': str(pkg.parent / 'ue_shaders')} if ooz else {}),
+                    **({'DM_LZ5_DECODER': lz5} if lz5 else {}))
     # a program n > 0 keeps its shaders in the application's add-ons (pack_dump.split_addons): a Switch 2 Edition's NVN2 archives are in its add-on (Wonder's 010015100B515001)
     r = subprocess.run([py, str(SPLIT), str(rd), str(ed / 'main'), str(tmp / 'pkg'),
                         *[str(tmp / f) for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv')], *([LIST_SEP.join(map(str, aoc))] if aoc else [])], env=env)   # LIST_SEP: shader_split.py's path_list (a path may hold a comma)

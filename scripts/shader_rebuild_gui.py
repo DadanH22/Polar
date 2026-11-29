@@ -111,6 +111,29 @@ class BuildWorker(QtCore.QThread):
         self.log_line.emit(f'ooz ready: {target}', False)
         return target
 
+    def _resolve_lz5(self, ctx: sfr.GameContext) -> Path | None:
+        p = self.params
+        if not p.get('use_ooz'):
+            return None
+        raw = (p.get('lz5_path') or '').strip()
+        if raw and Path(raw).is_file():
+            return Path(raw)
+        found = sfr.find_lz5(ctx.work_dir)
+        if found:
+            return found
+        exe = 'lz5unoodle.exe' if WINDOWS else 'lz5unoodle'
+        target = ctx.work_dir / 'tools' / exe
+        self.stage_changed.emit('Building lizard LZ5 decoder (lz5unoodle)...')
+        self.log_line.emit(f'$ sh {sfr.LIZARD_BUILD_SH} {target}', False)
+        ok, out = sfr.build_lz5(target)
+        if out:
+            for line in out.splitlines():
+                self.log_line.emit(line, not ok)
+        if not ok:
+            raise RuntimeError(f'Failed to build lizard LZ5 decoder: {out}')
+        self.log_line.emit(f'lz5unoodle ready: {target}', False)
+        return target
+
     def run(self):
         p = self.params
         ctx: sfr.GameContext = p['ctx']
@@ -121,7 +144,8 @@ class BuildWorker(QtCore.QThread):
                 self.stage_changed.emit('Running full build (Normal Mode)...')
                 if p['use_pack_android'] and ctx.game_source:
                     ooz_path = self._resolve_ooz(ctx)
-                    cmd, env = sfr.build_pack_command(ctx, threads, keep_code=p['keep_code'], ooz_path=ooz_path)
+                    lz5_path = self._resolve_lz5(ctx)
+                    cmd, env = sfr.build_pack_command(ctx, threads, keep_code=p['keep_code'], ooz_path=ooz_path, lz5_path=lz5_path)
                     rc = self._run_subprocess(cmd, env, 'Pack & Build')
                 else:
                     if not ctx.pkg_exists:
@@ -145,7 +169,8 @@ class BuildWorker(QtCore.QThread):
                     raise RuntimeError('pkg/ folder missing and no dump/.nup source selected.')
                 self.stage_changed.emit('pkg/ missing: splitting dump & rewriting code first...')
                 ooz_path = self._resolve_ooz(ctx)
-                cmd_sp, env_sp = sfr.build_pack_command(ctx, threads, ooz_path=ooz_path)
+                lz5_path = self._resolve_lz5(ctx)
+                cmd_sp, env_sp = sfr.build_pack_command(ctx, threads, ooz_path=ooz_path, lz5_path=lz5_path)
                 cmd_sp.append('--no-shaders')
                 rc = self._run_subprocess(cmd_sp, env_sp, 'Split & Code')
                 if rc != 0:
@@ -892,6 +917,7 @@ class ShaderRebuildWindow(QtWidgets.QMainWindow):
             'keep_code': self.chk_keep_code.isChecked(),
             'use_ooz': self.chk_ooz.isEnabled() and self.chk_ooz.isChecked(),
             'ooz_path': self.ooz_edit.text().strip(),
+            'lz5_path': '',
         }
         if mode == 'fast':
             if not self.scan:
