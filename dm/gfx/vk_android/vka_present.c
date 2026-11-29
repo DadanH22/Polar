@@ -60,9 +60,18 @@ void nxhost_set_window(ANativeWindow *w) {
 // ---------- Swapchain ----------
 enum { NFRAME = 3, MAXIMG = 8, PQ = 8, PRING = 512 };
 static ANativeWindow *g_win; static VkSurfaceKHR g_surf; static VkSwapchainKHR g_swap; static VkFormat g_swap_fmt; static VkExtent2D g_ext;
-// The direct-Vulkan front end (hle_vk_android.c) makes its own swapchain over the same window; it needs no reference, only the pointer.
-ANativeWindow *vka_window(void) { return g_win ? g_win : g_win_new; }
 static VkImage g_simg[MAXIMG]; static VkSemaphore g_sdone[MAXIMG]; static uint32_t g_nimg;
+// The direct-Vulkan front end (hle_vk_android.c) draws into the replay's own swapchain instead of making a second one
+// over the same window (which races with window_take and returns VK_ERROR_SURFACE_LOST_KHR).
+ANativeWindow *vka_window(void) { return g_win ? g_win : g_win_new; }
+uint64_t vka_swap(void) { return (uint64_t)(uintptr_t)g_swap; }
+uint32_t vka_swap_images(uint64_t *out, uint32_t n) {
+    uint32_t k = n < g_nimg ? n : g_nimg;
+    for (uint32_t i = 0; i < k; i++) out[i] = (uint64_t)(uintptr_t)g_simg[i];
+    return k;
+}
+uint32_t vka_swap_format(void) { return (uint32_t)g_swap_fmt; }
+void vka_swap_extent(uint32_t *w, uint32_t *h) { *w = g_ext.width; *h = g_ext.height; }
 static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int used; } g_fr[NFRAME];
 static VkCommandPool g_ppool; static unsigned g_fi;
 static uint64_t g_refresh_ns, g_last_desired, g_drawable_ns;

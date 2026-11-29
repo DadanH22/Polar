@@ -17,6 +17,13 @@ CUTS = {
     (0x93e8c, 'ea030232', '0a80a052', 'VammManager occupied node area: 1 GB to 64 MB'),
     (0x93fe0, 'ea030232', '0a40a052', 'AllocateAddressRegion: align regions of 1 GB and more to 32 MB'),
   ],
+  # SDK 18.3.5 (Super Mario Galaxy, Galaxy 2, Monster Train 2): nnmem_nlib_debug_break (a brk) reached from
+  # CentralHeap::Alloc → StandardAllocator::Allocate → posix_memalign after the first runtime-generated SPIR-V modules
+  # on the Android direct-Vulkan front end. Workaround (open): the failing allocation and its arguments are not known;
+  # let the break return to see how far the game goes.
+  '6075151627016eef437c1312f2e3ed56': [
+    (0x11f5b0, 'fedeffe7', 'c0035fd6', 'SDK nnmem debug break → ret (workaround, open)'),
+  ],
 }
 
 # SDK-wide function patches (dm/tools/nso_match.py): the two fixes above that hold for any game on an iPhone's small address space, for every game's sdk of a build with no CUTS

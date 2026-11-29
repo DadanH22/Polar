@@ -9,6 +9,11 @@ struct ANativeWindow;
 __attribute__((visibility("default"))) void nxhost_set_window(struct ANativeWindow *w);
 // The window as the replay holds it, for the direct-Vulkan front end's own swapchain (hle_vk_android.c)
 struct ANativeWindow *vka_window(void);
+// The replay's swapchain, for the direct-Vulkan front end (declared in dm/gfx/vk_android/vka_present.c)
+uint64_t vka_swap(void);                       // VkSwapchainKHR, as an integer to keep this header free of Vulkan types
+uint32_t vka_swap_images(uint64_t *out, uint32_t n);   // VkImage values
+uint32_t vka_swap_format(void);                // VkFormat
+void vka_swap_extent(uint32_t *w, uint32_t *h);
 // No game needed: sets the window, then clears a texture in placed guest memory to a colour through the NVN replay (records, submit, fence), reads two texels back through a
 // texture→buffer copy, and presents it for frames frames (the colour goes round the hues every 6 s). Returns 0 when every step worked; the log lines start with "[vk] selftest".
 // Also run when NXHOST_VK_SELFTEST=<frames> is set at the first nxhost_set_window, on a thread of its own

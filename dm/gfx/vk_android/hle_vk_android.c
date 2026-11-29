@@ -18,12 +18,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define DVLOG(...) do { static _Atomic int once_; if (getenv("DM_VK_LOG") && !atomic_exchange(&once_, 1)) VLOG(__VA_ARGS__); } while (0)
 #define DVRED(...) VRED_ONCE(__VA_ARGS__)
 
 // A hook is off until DM_VK_DIRECT is set: the same binary builds for the NVN games, which must not see half a Vulkan driver.
 static int dv_on(void) { static int on = -1; if (on < 0) on = getenv("DM_VK_DIRECT") && strcmp(getenv("DM_VK_DIRECT"), "0"); return on; }
+static void dv_close_rp(VkCommandBuffer cb);
 
 #define VK(name, ret, ...) HLE(#name, ret, hk_##name, __VA_ARGS__)
 #define STUB(name, ret, ...) VK(name, ret, __VA_ARGS__) { (void)dv_on(); DVRED("direct vk: %s not implemented", #name); return (ret)0; }
@@ -190,7 +192,9 @@ VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, VkResult, VkPhysicalDevice pd, VkS
     }
     memset(c, 0, sizeof *c);
     c->minImageCount = 2; c->maxImageCount = 4;
-    c->currentExtent = (VkExtent2D){1280, 720}; c->minImageExtent = (VkExtent2D){1, 1}; c->maxImageExtent = (VkExtent2D){1920, 1080};
+    // Report the console frame size, not the phone window's portrait swapchain: Hagi asserts on the surface extent it
+    // asked for. The replay's own swapchain still presents the picture; the game only draws into its images.
+    c->currentExtent = (VkExtent2D){1920, 1080}; c->minImageExtent = (VkExtent2D){1, 1}; c->maxImageExtent = (VkExtent2D){1920, 1080};
     c->maxImageArrayLayers = 1; c->currentTransform = VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR;
     c->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR;
     c->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -199,8 +203,10 @@ VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, VkResult, VkPhysicalDevice pd, VkS
 }
 VK(vkGetPhysicalDeviceSurfaceFormatsKHR, VkResult, VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *n, VkSurfaceFormatKHR *f) {
     (void)pd; (void)s;
-    static const VkSurfaceFormatKHR fs[] = {{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}, {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
-                                            {VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}, {VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+    // The replay's swapchain is R8G8B8A8_UNORM: report that first so the game asks for the same format as the images
+    // it will actually draw into (its own assert checks this, main+0x4d26e0).
+    static const VkSurfaceFormatKHR fs[] = {{VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}, {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+                                            {VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}, {VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
     const uint32_t k = sizeof fs / sizeof *fs;
     if (!f) { *n = k; return VK_SUCCESS; }
     uint32_t m = *n < k ? *n : k; memcpy(f, fs, m * sizeof *fs); *n = m; return m < k ? VK_INCOMPLETE : VK_SUCCESS;
@@ -298,7 +304,7 @@ VK(vkFreeDescriptorSets, VkResult, VkDevice d, VkDescriptorPool p, uint32_t n, c
     (void)d; NEED_R(vkFreeDescriptorSets); return p_vkFreeDescriptorSets(V.dev, p, n, s);
 }
 VK(vkUpdateDescriptorSets, void, VkDevice d, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
-    (void)d; vk.vkUpdateDescriptorSets(V.dev, nw, w, nc, c);
+    (void)d; DVLOG("UpdateDescriptorSets %u writes %u copies", nw, nc); vk.vkUpdateDescriptorSets(V.dev, nw, w, nc, c);
 }
 VK(vkCreatePipelineLayout, VkResult, VkDevice d, const VkPipelineLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineLayout *out) {
     (void)d; (void)a; VkPipelineLayoutCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreatePipelineLayout(V.dev, &c, NULL, out);
@@ -343,7 +349,7 @@ VK(vkMergePipelineCaches, VkResult, VkDevice d, VkPipelineCache dst, uint32_t n,
 }
 VK(vkCreateGraphicsPipelines, VkResult, VkDevice d, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci,
    const VkAllocationCallbacks *a, VkPipeline *out) {
-    (void)d; (void)cache; (void)a;
+    (void)d; (void)cache; (void)a; DVLOG("CreateGraphicsPipelines %u", n);
     for (uint32_t i = 0; i < n; i++) {
         VkGraphicsPipelineCreateInfo c = ci[i]; c.pNext = NULL;
         VkResult r = vk.vkCreateGraphicsPipelines(V.dev, VK_NULL_HANDLE, 1, &c, NULL, &out[i]);
@@ -383,16 +389,38 @@ VK(vkFreeCommandBuffers, void, VkDevice d, VkCommandPool p, uint32_t n, const Vk
 VK(vkBeginCommandBuffer, VkResult, VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) {
     VkCommandBufferBeginInfo c = *bi; c.pNext = NULL; return vk.vkBeginCommandBuffer(cb, &c);
 }
-VK(vkEndCommandBuffer, VkResult, VkCommandBuffer cb) { return vk.vkEndCommandBuffer(cb); }
+VK(vkEndCommandBuffer, VkResult, VkCommandBuffer cb) { dv_close_rp(cb); return vk.vkEndCommandBuffer(cb); }
 VK(vkResetCommandBuffer, VkResult, VkCommandBuffer cb, VkCommandBufferResetFlags f) { return vk.vkResetCommandBuffer(cb, f); }
 
+// Hagi ends its render pass and then issues more draws (the Mac layer resumes the pass around in-pass copies). A real
+// Vulkan driver needs those draws inside a pass, so keep the pass open and only close it when the game ends or reopens
+// the command buffer. The game's own vkCmdEndRenderPass is recorded as a request, not executed immediately.
+static PFN_vkCmdEndRenderPass dv_end_rp;
+static VkCommandBuffer dv_rp_cb[128];
+static int dv_rp_on[128];
+static void dv_close_rp(VkCommandBuffer cb) {
+    for (int i = 0; i < 128; i++) if (dv_rp_on[i] && dv_rp_cb[i] == cb) {
+        dv_rp_on[i] = 0;
+        if (!dv_end_rp && V.dev) dv_end_rp = (PFN_vkCmdEndRenderPass)vk.vkGetDeviceProcAddr(V.dev, "vkCmdEndRenderPass");
+        if (dv_end_rp) dv_end_rp(cb);
+        return;
+    }
+}
+static void dv_open_rp(VkCommandBuffer cb) {
+    int free_ = -1;
+    for (int i = 0; i < 128; i++) if (dv_rp_cb[i] == cb && dv_rp_on[i]) { dv_close_rp(cb); break; }
+    for (int i = 0; i < 128; i++) if (!dv_rp_on[i] && free_ < 0) free_ = i;
+    if (free_ >= 0) { dv_rp_cb[free_] = cb; dv_rp_on[free_] = 1; }
+}
 VK(vkCmdBeginRenderPass, void, VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents contents) {
+    DVLOG("CmdBeginRenderPass"); dv_open_rp(cb);
     VkRenderPassBeginInfo c = *bi; c.pNext = NULL; NEED_V(vkCmdBeginRenderPass); p_vkCmdBeginRenderPass(cb, &c, contents);
 }
-VK(vkCmdEndRenderPass, void, VkCommandBuffer cb) { NEED_V(vkCmdEndRenderPass); p_vkCmdEndRenderPass(cb); }
-VK(vkCmdBindPipeline, void, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) { NEED_V(vkCmdBindPipeline); p_vkCmdBindPipeline(cb, bp, p); }
+VK(vkCmdEndRenderPass, void, VkCommandBuffer cb) { DVLOG("CmdEndRenderPass (deferred)"); (void)cb; }
+VK(vkCmdBindPipeline, void, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) { DVLOG("CmdBindPipeline %d %p", bp, (void *)(uintptr_t)p); NEED_V(vkCmdBindPipeline); p_vkCmdBindPipeline(cb, bp, p); }
 VK(vkCmdBindDescriptorSets, void, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t first, uint32_t n,
    const VkDescriptorSet *sets, uint32_t nd, const uint32_t *dyn) {
+    DVLOG("CmdBindDescriptorSets first=%u n=%u dyn=%u", first, n, nd);
     NEED_V(vkCmdBindDescriptorSets); p_vkCmdBindDescriptorSets(cb, bp, l, first, n, sets, nd, dyn);
 }
 VK(vkCmdBindVertexBuffers, void, VkCommandBuffer cb, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *off) {
@@ -403,9 +431,9 @@ VK(vkCmdBindIndexBuffer, void, VkCommandBuffer cb, VkBuffer b, VkDeviceSize off,
 }
 VK(vkCmdSetViewport, void, VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport *v) { NEED_V(vkCmdSetViewport); p_vkCmdSetViewport(cb, first, n, v); }
 VK(vkCmdSetScissor, void, VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D *r) { NEED_V(vkCmdSetScissor); p_vkCmdSetScissor(cb, first, n, r); }
-VK(vkCmdDraw, void, VkCommandBuffer cb, uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) { NEED_V(vkCmdDraw); p_vkCmdDraw(cb, v, i, fv, fi); }
+VK(vkCmdDraw, void, VkCommandBuffer cb, uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) { DVLOG("CmdDraw %u/%u", v, i); NEED_V(vkCmdDraw); p_vkCmdDraw(cb, v, i, fv, fi); }
 VK(vkCmdDrawIndexed, void, VkCommandBuffer cb, uint32_t i, uint32_t n, uint32_t fi, int32_t vo, uint32_t fv) {
-    NEED_V(vkCmdDrawIndexed); p_vkCmdDrawIndexed(cb, i, n, fi, vo, fv);
+    DVLOG("CmdDrawIndexed %u/%u", i, n); NEED_V(vkCmdDrawIndexed); p_vkCmdDrawIndexed(cb, i, n, fi, vo, fv);
 }
 VK(vkCmdPushConstants, void, VkCommandBuffer cb, VkPipelineLayout l, VkShaderStageFlags s, uint32_t off, uint32_t n, const void *d) {
     NEED_V(vkCmdPushConstants); p_vkCmdPushConstants(cb, l, s, off, n, d);
@@ -429,7 +457,12 @@ VK(vkCmdWriteTimestamp, void, VkCommandBuffer cb, VkPipelineStageFlagBits s, VkQ
 
 // ---------- Submission and synchronisation ----------
 VK(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) {
-    (void)q; return vk.vkQueueSubmit(V.q, n, si, f);
+    (void)q;
+    if (getenv("DM_VK_LOG")) {
+        VLOG("QueueSubmit %u fence %p", n, (void *)(uintptr_t)f);
+        for (uint32_t i = 0; i < n; i++) VLOG("  submit %u: %u cb, %u waits, %u signals", i, si[i].commandBufferCount, si[i].waitSemaphoreCount, si[i].signalSemaphoreCount);
+    }
+    return vk.vkQueueSubmit(V.q, n, si, f);
 }
 VK(vkQueueWaitIdle, VkResult, VkQueue q) { (void)q; NEED_R(vkQueueWaitIdle); return p_vkQueueWaitIdle(V.q); }
 VK(vkDeviceWaitIdle, VkResult, VkDevice d) { (void)d; return vk.vkDeviceWaitIdle(V.dev); }
@@ -455,53 +488,23 @@ VK(vkGetQueryPoolResults, VkResult, VkDevice d, VkQueryPool p, uint32_t first, u
 }
 
 // ---------- Swapchain and present ----------
-// The game's VI surface is a token; the real swapchain is made over the launcher's ANativeWindow. One swapchain at a
-// time is enough for bring-up; the game's own VkSwapchainKHR handle is ignored and ours is returned instead.
-static VkSurfaceKHR g_surface;
+// Do not make a second surface over the launcher's window: the replay's present thread takes that window and
+// vkCreateAndroidSurfaceKHR races with it (VK_ERROR_SURFACE_LOST_KHR). Use the replay's swapchain and images instead;
+// the replay keeps presenting them, so the game's draws appear on its own frames.
 static VkSwapchainKHR g_swap;
 static VkImage g_img[8];
 static uint32_t g_nimg, g_w, g_h;
 static VkFormat g_fmt;
-static int dv_surface(void) {
-    if (g_surface) return 1;
-    ANativeWindow *w = vka_window();
-    if (!w || !V.has_android_surface) { DVRED("direct vk: no ANativeWindow for the swapchain"); return 0; }
-    VkAndroidSurfaceCreateInfoKHR ai = {VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, .window = w};
-    VkResult r = vk.vkCreateAndroidSurfaceKHR(V.inst, &ai, NULL, &g_surface);
-    if (r) { DVRED("direct vk: vkCreateAndroidSurfaceKHR %d", r); return 0; }
-    return 1;
-}
 VK(vkCreateSwapchainKHR, VkResult, VkDevice d, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out) {
-    (void)d; (void)a;
-    if (!dv_surface()) return VK_ERROR_SURFACE_LOST_KHR;
-    if (g_swap) vk.vkDestroySwapchainKHR(V.dev, g_swap, NULL);
-    g_w = ANativeWindow_getWidth(vka_window()); g_h = ANativeWindow_getHeight(vka_window());
-    if (!g_w || !g_h) { g_w = ci->imageExtent.width; g_h = ci->imageExtent.height; }
-    VkSurfaceFormatKHR formats[16]; uint32_t nf = 16;
-    vk.vkGetPhysicalDeviceSurfaceFormatsKHR(V.pd, g_surface, &nf, formats);
-    // Keep the format the game asked for: its own assert checks the swapchain's image format (main+0x4d26e0), and the
-    // console driver's B8G8R8A8_UNORM is also supported by the phone surface. Only fall back when the surface lacks it.
-    g_fmt = ci->imageFormat; VkColorSpaceKHR space = ci->imageColorSpace;
-    int found = 0;
-    for (uint32_t i = 0; i < nf; i++) if (formats[i].format == ci->imageFormat && formats[i].colorSpace == ci->imageColorSpace) {
-        g_fmt = formats[i].format; space = formats[i].colorSpace; found = 1; break;
-    }
-    if (!found && nf) { g_fmt = formats[0].format; space = formats[0].colorSpace; }
-    VkSurfaceCapabilitiesKHR caps;
-    vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(V.pd, g_surface, &caps);
-    VkSwapchainCreateInfoKHR c = *ci;
-    c.surface = g_surface; c.imageFormat = g_fmt; c.imageColorSpace = space;
-    c.imageExtent = (VkExtent2D){g_w, g_h}; c.preTransform = ci->preTransform;
-    c.pNext = NULL; c.oldSwapchain = VK_NULL_HANDLE;
-    VkResult r = vk.vkCreateSwapchainKHR(V.dev, &c, NULL, &g_swap);
-    if (r && c.preTransform != caps.currentTransform) {   // a phone surface may not list INHERIT: retry with its own transform
-        c.preTransform = caps.currentTransform; r = vk.vkCreateSwapchainKHR(V.dev, &c, NULL, &g_swap);
-    }
-    if (r) { DVRED("direct vk: vkCreateSwapchainKHR %d", r); return r; }
-    g_nimg = 0; vk.vkGetSwapchainImagesKHR(V.dev, g_swap, &g_nimg, NULL);
-    if (g_nimg > 8) g_nimg = 8;
-    vk.vkGetSwapchainImagesKHR(V.dev, g_swap, &g_nimg, g_img);
-    DVLOG("swapchain %ux%u format %d, %u images", g_w, g_h, g_fmt, g_nimg);
+    (void)d; (void)ci; (void)a;
+    for (int i = 0; i < 300 && !vka_swap(); i++) usleep(10000);   // the present thread creates it after taking the window
+    uint64_t sw = vka_swap();
+    if (!sw) { DVRED("direct vk: the replay has no swapchain to share"); return VK_ERROR_SURFACE_LOST_KHR; }
+    g_swap = (VkSwapchainKHR)(uintptr_t)sw;
+    g_fmt = (VkFormat)vka_swap_format();
+    vka_swap_extent(&g_w, &g_h);
+    g_nimg = vka_swap_images((uint64_t *)g_img, 8);
+    DVLOG("using the replay swapchain %ux%u format %d, %u images", g_w, g_h, g_fmt, g_nimg);
     *out = g_swap; return VK_SUCCESS;
 }
 VK(vkDestroySwapchainKHR, void, VkDevice d, VkSwapchainKHR s, const VkAllocationCallbacks *a) { (void)d; (void)s; (void)a; }
@@ -512,12 +515,26 @@ VK(vkGetSwapchainImagesKHR, VkResult, VkDevice d, VkSwapchainKHR s, uint32_t *n,
     for (uint32_t i = 0; i < k; i++) img[i] = g_img[i];
     *n = k; return k < g_nimg ? VK_INCOMPLETE : VK_SUCCESS;
 }
+static uint32_t g_frame;
 VK(vkAcquireNextImageKHR, VkResult, VkDevice d, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence f, uint32_t *out) {
-    (void)d; (void)s; return vk.vkAcquireNextImageKHR(V.dev, g_swap, timeout, sem, f, out);
+    (void)d; (void)s; (void)timeout;
+    *out = (g_frame++) % (g_nimg ? g_nimg : 1);   // the replay owns the real acquire; hand the game an image to draw into
+    // The game waits on these in its submits. Signal them here, as a real acquire would.
+    if (sem) {
+        NEED_R(vkSignalSemaphore);
+        VkSemaphoreSignalInfo info = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, NULL, sem, 0};
+        VkResult r = p_vkSignalSemaphore(V.dev, &info);
+        if (r) return r;
+    }
+    if (f) {
+        VkSubmitInfo empty = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        VkResult r = vk.vkQueueSubmit(V.q, 1, &empty, f);
+        if (r) return r;
+    }
+    return VK_SUCCESS;
 }
 VK(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {
-    (void)q; VkPresentInfoKHR c = *pi; c.swapchainCount = 1; c.pSwapchains = &g_swap; c.pNext = NULL;
-    return vk.vkQueuePresentKHR(V.q, &c);
+    (void)q; (void)pi; return VK_SUCCESS;   // the replay presents its swapchain on its own thread
 }
 
 // Everything else the console driver exposes is left to the named unimplemented stubs for now; the list grows as

@@ -1,0 +1,20 @@
+# Super Mario Galaxy (010099C022B96000): the rewriter's patches of this game's own builds. dm/tools/patch_nso.py loads every
+# profile's patches.py and applies those of a module's NSO build ID; CUTS and BINDING as described there ("Registered patches").
+CUTS = {
+  # 1.3.1 (v327680) main: the swapchain assert at main+0x4d26e0 is a `brk #0` reached when the surface does not satisfy
+  # the game's Switch-specific expectations (preTransform INHERIT; also its image-format/extent checks). On Android the
+  # host shares the replay's swapchain, whose window, format and extent the phone chooses, so those values cannot be
+  # reproduced exactly. Workaround (open): the trap's own function only reports the failure, so return from it.
+  '9d08cadcbcc1cea428381745291f8bc2': [
+    (0x4d26e0, 'fedeffe7', 'c0035fd6', 'swapchain assert trap → ret (workaround, open: the Android surface differs)'),
+  ],
+}
+
+# How general each patch is and could be (dm/tools/docs_patches.py "Binding"): what, its binding now, the loosest it
+# could have (goal), purpose, why; blocked or kept: why the gap stays open; checked: what was checked on game files.
+BINDING = [
+    {'what': 'swapchain assert trap → ret', 'now': 'build', 'goal': 'game', 'purpose': 'runtime',
+     'why': "the game's own assert on console-only swapchain values; the host cannot make a phone surface report them exactly, so the trap is the only reachable place to change",
+     'checked': 'the trap is `brk #0` at main+0x4d26e0 in the 1.3.1 build whose ID is the row above; no other build on hand',
+     'blocked': 'open: the values the game wants are only partly reproduced by the direct-Vulkan front end'},
+]
