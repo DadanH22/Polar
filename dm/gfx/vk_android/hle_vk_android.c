@@ -48,7 +48,7 @@ static void *dv_lookup(const char *name) {
     unsigned long sz = 0;
     const hle_ent *e = plat_table("swhle", &sz);
     for (int pass = 0; pass < 2; pass++) {
-        for (unsigned long i = 0; i + sizeof *e <= sz; i += sizeof *e)
+        for (unsigned long i = 0; i + sizeof *e <= sz; i++)   // i is an element index; sizeof *e is only the bound's byte step
             if (!strcmp(e[i].name, name)) return e[i].fn;
         size_t n = strlen(name);   // core promotions: Hagi and its SDK ask for KHR names of functions now in core
         if (n < 3 || strcmp(name + n - 3, "KHR")) break;
