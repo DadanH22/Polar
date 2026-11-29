@@ -106,10 +106,14 @@ static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 static struct { int type; void *obj; } g_h[MAX_H];
 static pthread_key_t g_keythr;
 static uint64_t g_next_id = 0x51;
+static uint64_t g_last_exit_id;   // stored, never printed in thread_exit: that may run on a tiny guest stack
 static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
 
 static uint32_t h_new(int type, void *obj) {     // Caller holds G
-    for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i; }
+    for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj;
+        uint32_t made = 0x1000 + i;
+        if (getenv("DM_WAIT_TRACE") && made >= 0x1008 && made <= 0x1010) { thr_t *c = pthread_getspecific(g_keythr); LOG("[wait] new handle %#x type=%d by th=%llu", made, type, (unsigned long long)(c ? c->id : 0)); }
+        return made; }
     die("handle table full");
 }
 static void *h_peek(uint32_t h, int type) {      // Lookup only, no report
@@ -195,6 +199,7 @@ void dm_thread_service_request(void) {
 // between publishing its blocked state and pthread_cond_wait releasing that
 // mutex. On return it is runnable before it goes back to guest code.
 void dm_thread_native_wait(int entering) {
+    if (entering && getenv("DM_WAIT_TRACE")) LOG("[wait] native from %p", __builtin_return_address(0));
     thr_t *t = pthread_getspecific(g_keythr);
     if (!t) return;
     pthread_mutex_lock(&G);
@@ -398,6 +403,7 @@ static void thr_free(thr_t *t) {   // Holding G; unlink from the all-threads cha
 }
 static void wake_sync_waiters(const void *obj);
 static void thread_exit(thr_t *t) {
+    g_last_exit_id = t->id;
     t->exit_ns = now_ns(); t->exit_tick = dm_thread_tick_fn ? dm_thread_tick_fn() : 0;
     // No logging here: the exit happens on the guest thread's own stack (some are only a dozen or so KiB), and a printf with floating point would blow the stack (real-device smoke test: SIGBUS when LibcurlResolver exits, backtrace fprintf → __dtoa). Only the time is recorded, and it is printed later in the state dump
     pthread_mutex_lock(&G);
@@ -605,6 +611,24 @@ static int sig_obj(uint32_t h, int *bad) {    // 1 = signaled (holding G)
 }
 // A synchronization object became signaled (an event, or a thread that exited): wake the WaitSynchronization waiters whose handle set holds it, so they re-check (holding G).
 // It used to wake every such waiter on every signal; each then re-checked its handles and went back to sleep, a wake-up per waiting thread per signal
+static void wake_sync_waiters(const void *obj);
+// Present completion on the direct-Vulkan front end: signal any event a guest thread is currently waiting on, as the
+// Apple Vulkan layer's present hand-off does. Gated by DM_VK_DIRECT, so no other game's waits are touched.
+void dm_vk_present_signal(void) {
+    if (!getenv("DM_VK_DIRECT")) return;
+    pthread_mutex_lock(&G);
+    for (unsigned i = 1; i < MAX_H; i++) if (g_h[i].type == O_EVENT_W) {
+        event_t *e = g_h[i].obj; if (!e || e->signaled) continue;
+        int wanted = 0;
+        for (thr_t *w = g_wait; w && !wanted; w = w->next) if (w->wkind == 4)
+            for (int k = 0; k < w->whn; k++) {
+                unsigned hi = w->whs[k] - 0x1000;
+                if (hi && hi < MAX_H && g_h[hi].obj == e) { wanted = 1; break; }
+            }
+        if (wanted) { e->signaled = 1; wake_sync_waiters(e); }
+    }
+    pthread_mutex_unlock(&G);
+}
 static void wake_sync_waiters(const void *obj) {
     for (thr_t *w = g_wait; w; ) { thr_t *n = w->next;
         if (w->wkind == 4) { int hit = !w->whs;
@@ -1055,6 +1079,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x0A: thread_exit(cur()); return 1;
     case 0x0B: {  // SleepThread(x0 ns); 0/-1/-2 = the various kinds of yield
         int64_t ns = (int64_t)regs[0];
+        if (ns >= 20000 && getenv("DM_WAIT_TRACE")) { thr_t *w = pthread_getspecific(g_keythr); LOG("[wait] th=%llu SleepThread %lld ns", (unsigned long long)(w ? w->id : 0), (long long)ns); }
         // A sleep, and YieldToAnyThread (-2), which takes the thread off its core so that lower-priority threads run there, end its part in a handoff;
         // the other yields (0, -1) pass the core only to threads of its own priority or higher
         if (ns > 0 || ns == -2) { thr_t *me = pthread_getspecific(g_keythr); if (me && me->nhand) { pthread_mutex_lock(&G); hand_leave(me); pthread_mutex_unlock(&G); } }
@@ -1062,7 +1087,10 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         // Yield (0 / -1 / -2), and sleeps shorter than 20 µs, which sleep_precise would return from at once: Super Mario Galaxy's Hagi polls with SleepThread(100 ns) (main+0x517c),
         // which kept a core at 100% (1.4 billion calls in 200 s); as yields they get the back-off below.
         // Count and time of the main thread's yields are recorded: a render task graph's "wait for everything to finish" is often pure polling + yield; measure how much of a frame it takes
-        else thr_yield(pthread_getspecific(g_keythr), regs);
+        else {
+            if (getenv("DM_WAIT_TRACE")) { thr_t *y = pthread_getspecific(g_keythr); static uint64_t n; if ((n++ % 100000) == 0) LOG("[wait] th=%llu yield ns=%lld", (unsigned long long)(y ? y->id : 0), (long long)ns); }
+            thr_yield(pthread_getspecific(g_keythr), regs);
+        }
         return 1;
     }
     case 0x0C: { pthread_mutex_lock(&G); thr_t *t = h_get((uint32_t)regs[1], O_THREAD);
@@ -1218,6 +1246,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         pthread_mutex_lock(&G);
         // SignalEvent accepts only the write end; ClearEvent accepts both ends; ResetSignal accepts only the read end
         uint32_t h = (uint32_t)regs[0];
+        if (getenv("DM_WAIT_TRACE") && h >= 0x1008 && h <= 0x1010) LOG("[wait] event SVC %#x handle %#x", num, h);
         event_t *e = num == 0x11 ? h_peek(h, O_EVENT_W) : num == 0x17 ? h_peek(h, O_EVENT_R)
                    : (h_peek(h, O_EVENT_W) ? h_peek(h, O_EVENT_W) : h_peek(h, O_EVENT_R));
         int64_t r = 0;
@@ -1231,6 +1260,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     }
     case 0x18: {  // WaitSynchronization(→w1 index; x1 handle array, w2 count, x3 timeout)
         thr_t *t = cur(); const uint32_t *hs = (const uint32_t *)regs[1]; int n = (int)regs[2]; int64_t ns = poll_wait_begin((int64_t)regs[3]);
+        if (getenv("DM_WAIT_TRACE")) LOG("[wait] th=%llu WaitSynchronization n=%d ns=%lld first=%x exit=%llu", (unsigned long long)t->id, n, (long long)ns, n ? hs[0] : 0, (unsigned long long)g_last_exit_id);
         int64_t deadline = ns > 0 ? (dm_detclock_enabled() ? (int64_t)guest_ns() : now_mono_ns()) + ns : 0;
         pthread_mutex_lock(&G);
         int64_t r; int idx = -1;
