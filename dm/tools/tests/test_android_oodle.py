@@ -65,15 +65,26 @@ class OodleNeedTest(unittest.TestCase):
 
     def test_containers(self):
         for body in ('romfs_marker\tarc/data.trpfs\n', '# Oodle PKZ\n', '# gfpak archives\n',
-                     '# Unreal .pak files\n', 'zip_store\t.forge:.pck:.webm\n', 'ROMFS_MARKER\tARC/DATA.TRPFS\n'):
+                     '# Unreal .pak files\n', 'zip_store\t.forge:.pck:.webm\n', 'ROMFS_MARKER\tARC/DATA.TRPFS\n',
+                     'romfs_marker\tGAME0.DAT\n', 'romfs_marker\tGAME.DAT\n', 'romfs_marker\tGAME6.DAT\n'):
             with self.subTest(body=body):
                 self.assertTrue(self.needed({'main.patched.bin': ''}, {'game.tsv': body}))
         self.assertFalse(self.needed({'main.patched.bin': ''}, {'game.tsv': 'name\tTest\nromfs_marker\tdata.bin\n'}))
+        # a .dat that is not a TT Games CC4 archive must not start the decoder
+        for body in ('zip_store\t.dat:.png\n', 'romfs_marker\tDATA.DAT\n', 'romfs_marker\tGAMER.DAT\n'):
+            with self.subTest(body=body):
+                self.assertFalse(self.needed({'main.patched.bin': ''}, {'game.tsv': body}))
 
     def test_dragon_quest_legacy_paks(self):
         """DRAGON QUEST XI S's real profile names its .pak, so the phone's Prepare starts the game's own LZ5 decoder"""
         body = (REPO / 'dm/games/01006C300E9F0000/game.tsv').read_text()
         self.assertIn('.pak', body)
+        self.assertTrue(self.needed({'main.patched.bin': ''}, {'game.tsv': body}))
+
+    def test_lego_star_wars_dat(self):
+        """LEGO Star Wars' real profile names its CC4 GAME*.DAT, so Prepare starts OodleService for the OODL members"""
+        body = (REPO / 'dm/games/010042D00D900000/game.tsv').read_text()
+        self.assertIn('GAME0.DAT', body)
         self.assertTrue(self.needed({'main.patched.bin': ''}, {'game.tsv': body}))
 
 

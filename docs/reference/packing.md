@@ -129,6 +129,14 @@
 - **Check:** `dm/tools/tests/test_split_ttdat.py` (15 tests: CC4 name/hash mapping, compact index pointers, OODL/DFLT chunks, malformed members, reflection between control and code, shared control bytes, decoder reporting). On the 1.10.0 `.nup` all seven DATs parse into 13,343 shader members, and a two-member probe decodes and scans 30 programs before the full split.
 - **Found on:** [LEGO Star Wars: The Skywalker Saga](../../dm/games/010042D00D900000/README.md) 1.10.0 (`main ec593a5f9552100a9fe95c4ca9e34873`). Upstream [issue #1597](https://github.com/seedds/nxnative/issues/1597) reports 667 executable and 97,648 RomFS shaders from a fresh split.
 
+### The phone's Prepare skips the Oodle decoder for TT Games DAT archives
+
+- **Symptom:** (Android) preparing LEGO Star Wars: The Skywalker Saga stops in the shader split with hundreds of `[RED] GAME.DAT: Oodle- or LZ5-compressed game files: set DM_OODLE_HOST ... or DM_OODLE_OOZ (its shaders are left out)` lines, one per DAT member, although the phone's readiness check passes.
+- **Cause:** `OodleNeed.needed()` decided whether `PackService` starts `OodleService`. It looked in the profile for Trinity `trpfs`, PKZ, GFPAK, `.pak` and `.forge` containers, but the CC4 DAT archives the TT Games reader opens are named `GAME.DAT` … `GAME6.DAT` and the profile only names `GAME0.DAT` as its `romfs_marker`. The decoder was never started, so `shader_split.py` had no `DM_OODLE_ANDROID_SOCKET` to send OODL streams to. This is a detection gap, not a decoder failure.
+- **Fix:** general, `OodleNeed.java` now also recognizes a `game<digits>.dat` ROM marker in the profile, so Prepare starts the game's own Oodle in `OodleService` for those archives. A bare `.dat` is not enough: other games have unrelated DAT files, and starting the service for them would be needless. PC builders were unaffected: `DM_OODLE_OOZ` is visible to the split directly.
+- **Check:** `dm/tools/tests/test_android_oodle.py` compiles the Java class with a JDK and checks the real LEGO Star Wars profile and synthetic `GAME.DAT` / `GAME0.DAT` markers, plus negative `.dat` names. The reporter's log is [GitHub issue #1](https://github.com/hidayat077/Polar/issues/1).
+- **Found on:** [LEGO Star Wars: The Skywalker Saga](../../dm/games/010042D00D900000/README.md) (`010042D00D900000`, v1.0.5 / 1.10.1, 2026-11-29).
+
 ## Add-on content
 
 ### DLC in Documents is ignored or removed DLC remains installed

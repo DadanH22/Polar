@@ -15,12 +15,20 @@ import java.util.Locale;
  * The pack must hold the rewritten main: scripts/pack_android.py's rewrite writes main.patched.bin (there
  * is no main.android.bin — dm/host/loader.c loads &lt;module&gt;.patched.bin). The profile names the
  * containers the split decodes: Game Freak's Trinity packs (arc/data.trpfs), PlatinumGames' PKZ (.pkz),
- * GFPAK archives or Unreal paks (.pak). The pack's own copy of game.tsv is written by the pack step, after
+ * GFPAK archives, Unreal paks (.pak), Frostbite (.forge) or TT Games' CC4 DAT indices (GAME0.DAT, whose
+ * OODL shader members the split decodes). The pack's own copy of game.tsv is written by the pack step, after
  * the split, so until then the APK's profile in tools.zip is the one to read. Checked on the JVM by
  * dm/tools/tests/test_android_oodle.py with OodleNeedJvmTest.
  */
 final class OodleNeed {
     private OodleNeed() {}
+
+    /** TT Games' CC4 ROM marker (LEGO Star Wars: GAME.DAT … GAME6.DAT); a plain ".dat" would match unrelated games. */
+    private static boolean gameDat(String text) {
+        for (String word : text.split("\\s+"))
+            if (word.startsWith("game") && word.endsWith(".dat") && word.substring(4, word.length() - 4).matches("\\d*")) return true;
+        return false;
+    }
 
     static boolean needed(File pack, File gameDir) {
         if (!new File(pack, "main.patched.bin").isFile()) return false;
@@ -28,7 +36,7 @@ final class OodleNeed {
             if (!tsv.isFile()) continue;
             try {
                 String text = new String(Files.readAllBytes(tsv.toPath()), StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
-                if (text.contains("trpfs") || text.contains("pkz") || text.contains("gfpak") || text.contains(".pak") || text.contains(".forge")) return true;
+                if (text.contains("trpfs") || text.contains("pkz") || text.contains("gfpak") || text.contains(".pak") || text.contains(".forge") || gameDat(text)) return true;
             } catch (IOException ignored) {
                 // A profile we cannot read is no reason to fail Prepare: the split says what it needs if so.
             }
