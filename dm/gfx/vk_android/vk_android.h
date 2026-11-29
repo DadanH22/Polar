@@ -7,6 +7,8 @@ struct ANativeWindow;
 // The surface to present to: the launcher calls it from any thread, before or after nxhost_main, again with every new surface (surfaceCreated / surfaceChanged) and with NULL when the
 // surface goes (surfaceDestroyed, before it returns). The replay holds its own reference (ANativeWindow_acquire) until the next call. Without a window, presents are counted and dropped
 __attribute__((visibility("default"))) void nxhost_set_window(struct ANativeWindow *w);
+// The window as the replay holds it, for the direct-Vulkan front end's own swapchain (hle_vk_android.c)
+struct ANativeWindow *vka_window(void);
 // No game needed: sets the window, then clears a texture in placed guest memory to a colour through the NVN replay (records, submit, fence), reads two texels back through a
 // texture→buffer copy, and presents it for frames frames (the colour goes round the hues every 6 s). Returns 0 when every step worked; the log lines start with "[vk] selftest".
 // Also run when NXHOST_VK_SELFTEST=<frames> is set at the first nxhost_set_window, on a thread of its own

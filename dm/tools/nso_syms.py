@@ -64,8 +64,10 @@ def host_hooks(host, forced=True):
         hooks |= set(re.findall(r'\bHLE\(\s*"([^"]+)"', t))
         if forced: hooks |= set(re.findall(r'\bHLE_FORCE(?:_DIRECT|_ALIAS)?\(\s*"([^"]+)"', t))
         if os.path.basename(f) == 'hle_table.c': hooks |= set(re.findall(r'\bL\((\w+)\)', t))
-    for f in glob.glob(os.path.join(d, '../gfx/vk/*.m')):
-        hooks |= set(re.findall(r'^VKB?\((vk\w+),', open(f, encoding='utf-8', errors='replace').read(), re.M))
+    for f in glob.glob(os.path.join(d, '../gfx/vk/*.m')) + glob.glob(os.path.join(d, '../gfx/vk_android/*.c')):
+        t = open(f, encoding='utf-8', errors='replace').read()
+        hooks |= set(re.findall(r'^VKB?\((vk\w+),', t, re.M))
+        hooks |= set(re.findall(r'\bVK\(\s*"(vk\w+)"', t))
     return hooks
 
 if __name__ == '__main__':

@@ -1,0 +1,510 @@
+// Direct-Vulkan games on Android (Super Mario Galaxy / Hagi, 010099C022B96000).
+// The NVN replay (the rest of dm/gfx/vk_android) answers NVN commands; a game that imports vk* directly needs
+// somebody to answer those imports. On Apple that is dm/gfx/vk/hle_vk.m (Vulkan → Metal); this file is its Android
+// counterpart: it registers the vk* names the game imports into the host's swhle table and forwards the calls to the
+// phone's own Vulkan driver through the device and PFN table of the NVN replay (vka_dev.c). Both front ends share one
+// VkDevice / VkQueue, one ANativeWindow, and the same target ABI for the game's own code (guest pointers are host pointers).
+//
+// Bring-up switches (env.txt, DM_GAME=<id>):
+//   DM_VK_DIRECT=1        answer vk* imports here instead of returning "not implemented" (off by default while it is partial)
+//   DM_VK_CAPTURE=<dir>   write every SPIR-V module the game hands to vkCreateShaderModule as <sha256[:16]>.spv
+//   DM_VK_LOG=1           log object creation
+// This file is built on Android only: android/host/CMakeLists.txt globs dm/gfx/vk_android/*.c, not the Apple .m files.
+#include "../../host/hle.h"
+#include "../../host/plat/plat.h"
+#include "vka.h"
+#include "vk_android.h"
+#include <vulkan/vulkan_vi.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define DVLOG(...) do { static _Atomic int once_; if (getenv("DM_VK_LOG") && !atomic_exchange(&once_, 1)) VLOG(__VA_ARGS__); } while (0)
+#define DVRED(...) VRED_ONCE(__VA_ARGS__)
+
+// A hook is off until DM_VK_DIRECT is set: the same binary builds for the NVN games, which must not see half a Vulkan driver.
+static int dv_on(void) { static int on = -1; if (on < 0) on = getenv("DM_VK_DIRECT") && strcmp(getenv("DM_VK_DIRECT"), "0"); return on; }
+
+#define VK(name, ret, ...) HLE(#name, ret, hk_##name, __VA_ARGS__)
+#define STUB(name, ret, ...) VK(name, ret, __VA_ARGS__) { (void)dv_on(); DVRED("direct vk: %s not implemented", #name); return (ret)0; }
+
+// One of the phone driver's functions, resolved once. The replay's vk table has 166 PFNs but not every name Hagi imports.
+#define NEED_R(f) \
+    static PFN_##f p_##f; \
+    if (!p_##f && V.dev) p_##f = (PFN_##f)vk.vkGetDeviceProcAddr(V.dev, #f); \
+    if (!p_##f) { DVRED("direct vk: the driver has no %s", #f); return VK_ERROR_FEATURE_NOT_PRESENT; }
+#define NEED_V(f) \
+    static PFN_##f p_##f; \
+    if (!p_##f && V.dev) p_##f = (PFN_##f)vk.vkGetDeviceProcAddr(V.dev, #f); \
+    if (!p_##f) { DVRED("direct vk: the driver has no %s", #f); return; }
+#define NEED_I(f) \
+    static PFN_##f p_##f; \
+    if (!p_##f && V.inst) p_##f = (PFN_##f)vk.vkGetInstanceProcAddr(V.inst, #f); \
+    if (!p_##f) { DVRED("direct vk: the driver has no %s", #f); return VK_ERROR_FEATURE_NOT_PRESENT; }
+
+// ---------- Proc addresses ----------
+static void *dv_lookup(const char *name) {
+    if (!name || strncmp(name, "vk", 2)) return NULL;
+    unsigned long sz = 0;
+    const hle_ent *e = plat_table("swhle", &sz);
+    for (int pass = 0; pass < 2; pass++) {
+        for (unsigned long i = 0; i + sizeof *e <= sz; i += sizeof *e)
+            if (!strcmp(e[i].name, name)) return e[i].fn;
+        size_t n = strlen(name);   // core promotions: Hagi and its SDK ask for KHR names of functions now in core
+        if (n < 3 || strcmp(name + n - 3, "KHR")) break;
+        char core[128]; if (n >= sizeof core) break;
+        memcpy(core, name, n - 3); core[n - 3] = 0; name = core;
+    }
+    return NULL;
+}
+
+VK(vkGetInstanceProcAddr, PFN_vkVoidFunction, VkInstance instance, const char *name) {
+    (void)instance; return (PFN_vkVoidFunction)dv_lookup(name);
+}
+VK(vkGetDeviceProcAddr, PFN_vkVoidFunction, VkDevice device, const char *name) {
+    (void)device; return (PFN_vkVoidFunction)dv_lookup(name);
+}
+
+// ---------- Instance and physical device ----------
+VK(vkEnumerateInstanceVersion, VkResult, uint32_t *v) { *v = VK_API_VERSION_1_1; return VK_SUCCESS; }
+VK(vkEnumerateInstanceLayerProperties, VkResult, uint32_t *n, VkLayerProperties *p) { (void)p; *n = 0; return VK_SUCCESS; }
+VK(vkEnumerateInstanceExtensionProperties, VkResult, const char *layer, uint32_t *n, VkExtensionProperties *p) {
+    static const char *names[] = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_NN_vi_surface", VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME};
+    if (layer) { *n = 0; return VK_ERROR_LAYER_NOT_PRESENT; }
+    if (!p) { *n = sizeof names / sizeof *names; return VK_SUCCESS; }
+    uint32_t k = 0, want = *n;
+    for (uint32_t i = 0; i < sizeof names / sizeof *names && k < want; i++) {
+        snprintf(p[k].extensionName, sizeof p[k].extensionName, "%s", names[i]); p[k].specVersion = 1; k++;
+    }
+    *n = k; return k < sizeof names / sizeof *names ? VK_INCOMPLETE : VK_SUCCESS;
+}
+VK(vkCreateInstance, VkResult, const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *out) {
+    (void)ci; (void)a;
+    if (!dv_on() || !vka_init()) { DVRED("direct vk: no Vulkan device (DM_VK_DIRECT=1)"); return VK_ERROR_INITIALIZATION_FAILED; }
+    *out = V.inst; return VK_SUCCESS;
+}
+VK(vkDestroyInstance, void, VkInstance i, const VkAllocationCallbacks *a) { (void)i; (void)a; }
+VK(vkEnumeratePhysicalDevices, VkResult, VkInstance i, uint32_t *n, VkPhysicalDevice *p) {
+    (void)i; if (!p) { *n = 1; return VK_SUCCESS; }
+    if (!*n) return VK_INCOMPLETE;
+    *n = 1; p[0] = V.pd; return VK_SUCCESS;
+}
+
+// Tegra X1 limits as the Switch driver reports them. The phone has more of most things; telling the game the smaller
+// numbers keeps its own allocator and layout decisions the same as on the console. Where the phone has less, the
+// driver's own create calls will say so rather than the game choosing an impossible layout up front.
+static void dv_props(VkPhysicalDeviceProperties *p) {
+    memset(p, 0, sizeof *p);
+    p->apiVersion = VK_API_VERSION_1_1; p->driverVersion = VK_MAKE_API_VERSION(0, 1, 0, 0); p->vendorID = 0x10de; p->deviceID = 0x92ba;
+    p->deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; snprintf(p->deviceName, sizeof p->deviceName, "NVIDIA Tegra X1 (nvgpu)");
+    VkPhysicalDeviceLimits *l = &p->limits;
+    l->maxImageDimension1D = l->maxImageDimension2D = l->maxImageDimensionCube = 16384; l->maxImageDimension3D = 2048; l->maxImageArrayLayers = 2048;
+    l->maxTexelBufferElements = 1u << 27; l->maxUniformBufferRange = 65536; l->maxStorageBufferRange = 1u << 30; l->maxPushConstantsSize = 256;
+    l->maxMemoryAllocationCount = 4096; l->maxSamplerAllocationCount = 4000; l->bufferImageGranularity = 1024; l->maxBoundDescriptorSets = 8;
+    l->maxPerStageDescriptorSamplers = 16; l->maxPerStageDescriptorUniformBuffers = 15; l->maxPerStageDescriptorStorageBuffers = 16;
+    l->maxPerStageDescriptorSampledImages = 31; l->maxPerStageDescriptorStorageImages = 8; l->maxPerStageDescriptorInputAttachments = 8; l->maxPerStageResources = 128;
+    l->maxDescriptorSetSamplers = 4000; l->maxDescriptorSetUniformBuffers = 90; l->maxDescriptorSetUniformBuffersDynamic = 15;
+    l->maxDescriptorSetStorageBuffers = 96; l->maxDescriptorSetStorageBuffersDynamic = 16; l->maxDescriptorSetSampledImages = 4096;
+    l->maxDescriptorSetStorageImages = 4096; l->maxDescriptorSetInputAttachments = 8;
+    l->maxVertexInputAttributes = 31; l->maxVertexInputBindings = 14; l->maxVertexInputAttributeOffset = 2047; l->maxVertexInputBindingStride = 2048; l->maxVertexOutputComponents = 128;
+    l->maxFragmentInputComponents = 128; l->maxFragmentOutputAttachments = 8; l->maxFragmentDualSrcAttachments = 1; l->maxFragmentCombinedOutputResources = 16;
+    l->maxComputeSharedMemorySize = 32768; l->maxComputeWorkGroupCount[0] = l->maxComputeWorkGroupCount[1] = l->maxComputeWorkGroupCount[2] = 65535;
+    l->maxComputeWorkGroupInvocations = 1024; l->maxComputeWorkGroupSize[0] = l->maxComputeWorkGroupSize[1] = 1024; l->maxComputeWorkGroupSize[2] = 64;
+    l->subPixelPrecisionBits = l->subTexelPrecisionBits = l->mipmapPrecisionBits = 8;
+    l->maxDrawIndexedIndexValue = l->maxDrawIndirectCount = 0xffffffffu; l->maxSamplerLodBias = 15; l->maxSamplerAnisotropy = 16; l->maxViewports = 1;
+    l->maxViewportDimensions[0] = l->maxViewportDimensions[1] = 16384; l->viewportBoundsRange[0] = -32768; l->viewportBoundsRange[1] = 32767; l->viewportSubPixelBits = 8;
+    l->minMemoryMapAlignment = 64; l->minTexelBufferOffsetAlignment = l->minUniformBufferOffsetAlignment = l->minStorageBufferOffsetAlignment = 256;
+    l->minTexelOffset = -8; l->maxTexelOffset = 7; l->minTexelGatherOffset = -32; l->maxTexelGatherOffset = 31;
+    l->minInterpolationOffset = -0.5f; l->maxInterpolationOffset = 0.4375f; l->subPixelInterpolationOffsetBits = 4;
+    l->maxFramebufferWidth = l->maxFramebufferHeight = 16384; l->maxFramebufferLayers = 2048;
+    l->framebufferColorSampleCounts = l->framebufferDepthSampleCounts = l->framebufferStencilSampleCounts = l->framebufferNoAttachmentsSampleCounts = 0x7;
+    l->maxColorAttachments = 8; l->sampledImageColorSampleCounts = l->sampledImageIntegerSampleCounts = l->sampledImageDepthSampleCounts = l->sampledImageStencilSampleCounts = 0x7;
+    l->storageImageSampleCounts = 1; l->maxSampleMaskWords = 1; l->timestampComputeAndGraphics = 1; l->timestampPeriod = 1;
+    l->maxClipDistances = 8; l->maxCombinedClipAndCullDistances = 8; l->discreteQueuePriorities = 2;
+    l->pointSizeRange[0] = 1; l->pointSizeRange[1] = 511; l->lineWidthRange[0] = l->lineWidthRange[1] = 1;
+    l->pointSizeGranularity = 0.0625f; l->strictLines = 1; l->standardSampleLocations = 1;
+    l->optimalBufferCopyOffsetAlignment = l->optimalBufferCopyRowPitchAlignment = 256; l->nonCoherentAtomSize = 64;
+}
+static void dv_feats(VkPhysicalDeviceFeatures *f) {
+    memset(f, 0, sizeof *f);
+    f->robustBufferAccess = f->fullDrawIndexUint32 = f->imageCubeArray = f->independentBlend = f->sampleRateShading = f->dualSrcBlend = 1;
+    f->drawIndirectFirstInstance = f->depthClamp = f->depthBiasClamp = f->fillModeNonSolid = f->largePoints = f->samplerAnisotropy = 1;
+    f->textureCompressionBC = f->textureCompressionASTC_LDR = f->occlusionQueryPrecise = f->fragmentStoresAndAtomics = 1;
+    f->shaderImageGatherExtended = f->shaderClipDistance = f->shaderResourceMinLod = 1;
+}
+static void dv_mem(VkPhysicalDeviceMemoryProperties *m) {
+    memset(m, 0, sizeof *m);
+    const VkMemoryPropertyFlags dl = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    m->memoryTypeCount = 3;
+    m->memoryTypes[0] = (VkMemoryType){dl, 0}; m->memoryTypes[1] = (VkMemoryType){dl | hv, 0};
+    m->memoryTypes[2] = (VkMemoryType){dl | hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0};
+    m->memoryHeapCount = 1; m->memoryHeaps[0] = (VkMemoryHeap){3ull << 30, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+}
+VK(vkGetPhysicalDeviceProperties, void, VkPhysicalDevice pd, VkPhysicalDeviceProperties *p) { (void)pd; dv_props(p); }
+VK(vkGetPhysicalDeviceProperties2, void, VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p) { (void)pd; dv_props(&p->properties); }
+VK(vkGetPhysicalDeviceFeatures, void, VkPhysicalDevice pd, VkPhysicalDeviceFeatures *f) { (void)pd; dv_feats(f); }
+VK(vkGetPhysicalDeviceFeatures2, void, VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *f) { (void)pd; dv_feats(&f->features); }
+VK(vkGetPhysicalDeviceMemoryProperties, void, VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties *m) { (void)pd; dv_mem(m); }
+VK(vkGetPhysicalDeviceMemoryProperties2, void, VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties2 *m) { (void)pd; dv_mem(&m->memoryProperties); }
+VK(vkGetPhysicalDeviceQueueFamilyProperties, void, VkPhysicalDevice pd, uint32_t *n, VkQueueFamilyProperties *p) {
+    (void)pd; if (!p) { *n = 1; return; } if (!*n) return;
+    *n = 1; p[0] = (VkQueueFamilyProperties){VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 16, 64, {1, 1, 1}};
+}
+VK(vkGetPhysicalDeviceFormatProperties, void, VkPhysicalDevice pd, VkFormat format, VkFormatProperties *p) {
+    VkFormatProperties r = {0};
+    if (vk.vkGetPhysicalDeviceFormatProperties) vk.vkGetPhysicalDeviceFormatProperties(V.pd, format, &r);
+    *p = r;   // the phone's real format support; the game's fmt table comes from the same Vulkan headers
+}
+VK(vkGetPhysicalDeviceImageFormatProperties, VkResult, VkPhysicalDevice pd, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage,
+   VkImageCreateFlags flags, VkImageFormatProperties *p) {
+    (void)pd; NEED_I(vkGetPhysicalDeviceImageFormatProperties);
+    return p_vkGetPhysicalDeviceImageFormatProperties(V.pd, format, type, tiling, usage, flags, p);
+}
+VK(vkEnumerateDeviceLayerProperties, VkResult, VkPhysicalDevice pd, uint32_t *n, VkLayerProperties *p) { (void)pd; (void)p; *n = 0; return VK_SUCCESS; }
+VK(vkEnumerateDeviceExtensionProperties, VkResult, VkPhysicalDevice pd, const char *layer, uint32_t *n, VkExtensionProperties *p) {
+    (void)pd; if (layer) { *n = 0; return VK_ERROR_LAYER_NOT_PRESENT; }
+    if (vk.vkEnumerateDeviceExtensionProperties) return vk.vkEnumerateDeviceExtensionProperties(V.pd, layer, n, p);
+    *n = 0; return VK_SUCCESS;
+}
+
+// ---------- Surface and swapchain ----------
+// The Switch surface (vkCreateViSurfaceNN) is a handle we own; the swapchain below is made over the launcher's ANativeWindow.
+#define VI_SURFACE ((VkSurfaceKHR)(uintptr_t)0x564b5346)
+VK(vkCreateViSurfaceNN, VkResult, VkInstance i, const VkViSurfaceCreateInfoNN *ci, const VkAllocationCallbacks *a, VkSurfaceKHR *out) {
+    (void)i; (void)ci; (void)a; *out = VI_SURFACE; DVLOG("CreateViSurfaceNN"); return VK_SUCCESS;
+}
+VK(vkDestroySurfaceKHR, void, VkInstance i, VkSurfaceKHR s, const VkAllocationCallbacks *a) { (void)i; (void)s; (void)a; }
+VK(vkGetPhysicalDeviceSurfaceSupportKHR, VkResult, VkPhysicalDevice pd, uint32_t fam, VkSurfaceKHR s, VkBool32 *ok) {
+    (void)pd; (void)s; *ok = fam == V.qf; return VK_SUCCESS;
+}
+VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, VkResult, VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c) {
+    (void)pd; (void)s;
+    VkSurfaceCapabilitiesKHR real = {0};
+    if (V.has_android_surface && vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR) {
+        // No Android window surface here yet (the game's surface is the VI one); report the handheld frame size the
+        // game lays out for, and INHERIT as on the console (Galaxy asserts when the surface does not list it).
+    }
+    memset(c, 0, sizeof *c);
+    c->minImageCount = 2; c->maxImageCount = 4;
+    c->currentExtent = (VkExtent2D){1280, 720}; c->minImageExtent = (VkExtent2D){1, 1}; c->maxImageExtent = (VkExtent2D){1920, 1080};
+    c->maxImageArrayLayers = 1; c->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    c->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR;
+    c->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    c->supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    (void)real; return VK_SUCCESS;
+}
+VK(vkGetPhysicalDeviceSurfaceFormatsKHR, VkResult, VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *n, VkSurfaceFormatKHR *f) {
+    (void)pd; (void)s;
+    static const VkSurfaceFormatKHR fs[] = {{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}, {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+                                            {VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}, {VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+    const uint32_t k = sizeof fs / sizeof *fs;
+    if (!f) { *n = k; return VK_SUCCESS; }
+    uint32_t m = *n < k ? *n : k; memcpy(f, fs, m * sizeof *fs); *n = m; return m < k ? VK_INCOMPLETE : VK_SUCCESS;
+}
+VK(vkGetPhysicalDeviceSurfacePresentModesKHR, VkResult, VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *n, VkPresentModeKHR *m) {
+    (void)pd; (void)s; if (!m) { *n = 1; return VK_SUCCESS; } if (!*n) return VK_INCOMPLETE;
+    *n = 1; m[0] = VK_PRESENT_MODE_FIFO_KHR; return VK_SUCCESS;
+}
+
+// ---------- Device and queue ----------
+VK(vkCreateDevice, VkResult, VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out) {
+    (void)pd; (void)ci; (void)a; *out = V.dev; DVLOG("CreateDevice"); return VK_SUCCESS;
+}
+VK(vkDestroyDevice, void, VkDevice d, const VkAllocationCallbacks *a) { (void)d; (void)a; }
+VK(vkGetDeviceQueue, void, VkDevice d, uint32_t fam, uint32_t idx, VkQueue *q) { (void)d; (void)fam; (void)idx; *q = V.q; }
+
+// ---------- Memory ----------
+// The game allocates with indices 0/1/2 into the three fake memory types above. Map them onto types the phone
+// actually has; the bits we report in requirements stay 7 so the game keeps using those three indices.
+static uint32_t dv_mem_map[3] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+static uint32_t dv_real_type(uint32_t fake) {
+    if (fake >= 3) return fake;
+    uint32_t r = dv_mem_map[fake];
+    if (r == UINT32_MAX) {
+        static const VkMemoryPropertyFlags want[3] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT};
+        r = vka_mem_type(0xffffffff, want[fake], 0);
+        if (r == UINT32_MAX) r = vka_mem_type(0xffffffff, 0, 0);
+        dv_mem_map[fake] = r;
+    }
+    return r;
+}
+VK(vkAllocateMemory, VkResult, VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
+    (void)d; (void)a;
+    VkMemoryAllocateInfo c = *ai; c.pNext = NULL;   // the game's dedicated-allocation chains describe its NVIDIA driver
+    c.memoryTypeIndex = dv_real_type(ai->memoryTypeIndex);
+    return vk.vkAllocateMemory(V.dev, &c, NULL, out);
+}
+VK(vkFreeMemory, void, VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkFreeMemory(V.dev, m, NULL); }
+VK(vkMapMemory, VkResult, VkDevice d, VkDeviceMemory m, VkDeviceSize off, VkDeviceSize size, VkMemoryMapFlags f, void **out) {
+    (void)d; return vk.vkMapMemory(V.dev, m, off, size, f, out);
+}
+VK(vkUnmapMemory, void, VkDevice d, VkDeviceMemory m) { (void)d; vk.vkUnmapMemory(V.dev, m); }
+VK(vkFlushMappedMemoryRanges, VkResult, VkDevice d, uint32_t n, const VkMappedMemoryRange *r) {
+    (void)d; NEED_R(vkFlushMappedMemoryRanges); return p_vkFlushMappedMemoryRanges(V.dev, n, r);
+}
+VK(vkInvalidateMappedMemoryRanges, VkResult, VkDevice d, uint32_t n, const VkMappedMemoryRange *r) {
+    (void)d; NEED_R(vkInvalidateMappedMemoryRanges); return p_vkInvalidateMappedMemoryRanges(V.dev, n, r);
+}
+VK(vkGetBufferMemoryRequirements, void, VkDevice d, VkBuffer b, VkMemoryRequirements *r) {
+    (void)d; vk.vkGetBufferMemoryRequirements(V.dev, b, r); r->memoryTypeBits = 7;
+}
+VK(vkGetImageMemoryRequirements, void, VkDevice d, VkImage i, VkMemoryRequirements *r) {
+    (void)d; vk.vkGetImageMemoryRequirements(V.dev, i, r); r->memoryTypeBits = 7;
+}
+VK(vkGetImageMemoryRequirements2, void, VkDevice d, const VkImageMemoryRequirementsInfo2 *i, VkMemoryRequirements2 *r) {
+    (void)d; NEED_V(vkGetImageMemoryRequirements2); p_vkGetImageMemoryRequirements2(V.dev, i, r); r->memoryRequirements.memoryTypeBits = 7;
+}
+VK(vkGetImageSubresourceLayout, void, VkDevice d, VkImage i, const VkImageSubresource *s, VkSubresourceLayout *l) {
+    (void)d; NEED_V(vkGetImageSubresourceLayout); p_vkGetImageSubresourceLayout(V.dev, i, s, l);
+}
+
+// ---------- Buffers, images, views, samplers ----------
+VK(vkCreateBuffer, VkResult, VkDevice d, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *out) {
+    (void)d; (void)a; VkBufferCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateBuffer(V.dev, &c, NULL, out);
+}
+VK(vkDestroyBuffer, void, VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyBuffer(V.dev, b, NULL); }
+VK(vkBindBufferMemory, VkResult, VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize off) { (void)d; return vk.vkBindBufferMemory(V.dev, b, m, off); }
+VK(vkCreateImage, VkResult, VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out) {
+    (void)d; (void)a; VkImageCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateImage(V.dev, &c, NULL, out);
+}
+VK(vkDestroyImage, void, VkDevice d, VkImage i, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyImage(V.dev, i, NULL); }
+VK(vkBindImageMemory, VkResult, VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize off) { (void)d; return vk.vkBindImageMemory(V.dev, i, m, off); }
+VK(vkCreateImageView, VkResult, VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *out) {
+    (void)d; (void)a; VkImageViewCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateImageView(V.dev, &c, NULL, out);
+}
+VK(vkDestroyImageView, void, VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyImageView(V.dev, v, NULL); }
+VK(vkCreateSampler, VkResult, VkDevice d, const VkSamplerCreateInfo *ci, const VkAllocationCallbacks *a, VkSampler *out) {
+    (void)d; (void)a; VkSamplerCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateSampler(V.dev, &c, NULL, out);
+}
+VK(vkDestroySampler, void, VkDevice d, VkSampler s, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroySampler(V.dev, s, NULL); }
+
+// ---------- Descriptors, shaders, pipelines, render passes ----------
+VK(vkCreateDescriptorSetLayout, VkResult, VkDevice d, const VkDescriptorSetLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorSetLayout *out) {
+    (void)d; (void)a; VkDescriptorSetLayoutCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateDescriptorSetLayout(V.dev, &c, NULL, out);
+}
+VK(vkDestroyDescriptorSetLayout, void, VkDevice d, VkDescriptorSetLayout l, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyDescriptorSetLayout(V.dev, l, NULL); }
+VK(vkCreateDescriptorPool, VkResult, VkDevice d, const VkDescriptorPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorPool *out) {
+    (void)d; (void)a; VkDescriptorPoolCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateDescriptorPool(V.dev, &c, NULL, out);
+}
+VK(vkDestroyDescriptorPool, void, VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyDescriptorPool(V.dev, p, NULL); }
+VK(vkAllocateDescriptorSets, VkResult, VkDevice d, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *out) { (void)d; return vk.vkAllocateDescriptorSets(V.dev, ai, out); }
+VK(vkFreeDescriptorSets, VkResult, VkDevice d, VkDescriptorPool p, uint32_t n, const VkDescriptorSet *s) {
+    (void)d; NEED_R(vkFreeDescriptorSets); return p_vkFreeDescriptorSets(V.dev, p, n, s);
+}
+VK(vkUpdateDescriptorSets, void, VkDevice d, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
+    (void)d; vk.vkUpdateDescriptorSets(V.dev, nw, w, nc, c);
+}
+VK(vkCreatePipelineLayout, VkResult, VkDevice d, const VkPipelineLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineLayout *out) {
+    (void)d; (void)a; VkPipelineLayoutCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreatePipelineLayout(V.dev, &c, NULL, out);
+}
+VK(vkDestroyPipelineLayout, void, VkDevice d, VkPipelineLayout l, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyPipelineLayout(V.dev, l, NULL); }
+
+// SPIR-V is generated by the game itself; write it out when asked so bring-up on a phone needs no Mac capture.
+static void dv_capture(const void *code, size_t n) {
+    const char *dir = getenv("DM_VK_CAPTURE");
+    if (!dir) return;
+    unsigned char digest[32];
+    plat_sha256(code, n, digest);
+    char key[33];
+    for (int i = 0; i < 16; i++) snprintf(key + i * 2, 3, "%02x", digest[i]);
+    char path[512]; snprintf(path, sizeof path, "%s/%s.spv", dir, key);
+    char tmp[552]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb"); if (!f) return;
+    fwrite(code, 1, n, f); fclose(f); rename(tmp, path);
+}
+VK(vkCreateShaderModule, VkResult, VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
+    (void)d; (void)a; dv_capture(ci->pCode, ci->codeSize);
+    VkShaderModuleCreateInfo c = *ci; c.pNext = NULL;
+    return vk.vkCreateShaderModule(V.dev, &c, NULL, out);
+}
+VK(vkDestroyShaderModule, void, VkDevice d, VkShaderModule m, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyShaderModule(V.dev, m, NULL); }
+// The game's pipeline caches contain NVIDIA binary blobs; a phone driver cannot consume them. Give it an empty cache.
+VkPipelineCache g_empty_cache;
+VK(vkCreatePipelineCache, VkResult, VkDevice d, const VkPipelineCacheCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineCache *out) {
+    (void)d; (void)ci; (void)a;
+    if (!g_empty_cache) {
+        VkPipelineCacheCreateInfo c = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        vk.vkCreatePipelineCache(V.dev, &c, NULL, &g_empty_cache);
+    }
+    *out = g_empty_cache; return VK_SUCCESS;
+}
+VK(vkDestroyPipelineCache, void, VkDevice d, VkPipelineCache c, const VkAllocationCallbacks *a) { (void)d; (void)c; (void)a; }
+VK(vkGetPipelineCacheData, VkResult, VkDevice d, VkPipelineCache c, size_t *n, void *data) {
+    (void)d; (void)c; if (!data) { *n = 0; return VK_SUCCESS; } *n = 0; return VK_INCOMPLETE;
+}
+VK(vkMergePipelineCaches, VkResult, VkDevice d, VkPipelineCache dst, uint32_t n, const VkPipelineCache *src) {
+    (void)d; (void)dst; (void)n; (void)src; return VK_SUCCESS;
+}
+VK(vkCreateGraphicsPipelines, VkResult, VkDevice d, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci,
+   const VkAllocationCallbacks *a, VkPipeline *out) {
+    (void)d; (void)cache; (void)a;
+    for (uint32_t i = 0; i < n; i++) {
+        VkGraphicsPipelineCreateInfo c = ci[i]; c.pNext = NULL;
+        VkResult r = vk.vkCreateGraphicsPipelines(V.dev, VK_NULL_HANDLE, 1, &c, NULL, &out[i]);
+        if (r != VK_SUCCESS) return r;
+    }
+    return VK_SUCCESS;
+}
+VK(vkCreateComputePipelines, VkResult, VkDevice d, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *ci,
+   const VkAllocationCallbacks *a, VkPipeline *out) {
+    (void)d; (void)cache; (void)a;
+    for (uint32_t i = 0; i < n; i++) {
+        VkComputePipelineCreateInfo c = ci[i]; c.pNext = NULL;
+        VkResult r = vk.vkCreateComputePipelines(V.dev, VK_NULL_HANDLE, 1, &c, NULL, &out[i]);
+        if (r != VK_SUCCESS) return r;
+    }
+    return VK_SUCCESS;
+}
+VK(vkDestroyPipeline, void, VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyPipeline(V.dev, p, NULL); }
+VK(vkCreateRenderPass, VkResult, VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
+    (void)d; (void)a; VkRenderPassCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateRenderPass(V.dev, &c, NULL, out);
+}
+VK(vkDestroyRenderPass, void, VkDevice d, VkRenderPass p, const VkAllocationCallbacks *a) { (void)d; (void)a; NEED_V(vkDestroyRenderPass); p_vkDestroyRenderPass(V.dev, p, NULL); }
+VK(vkCreateFramebuffer, VkResult, VkDevice d, const VkFramebufferCreateInfo *ci, const VkAllocationCallbacks *a, VkFramebuffer *out) {
+    (void)d; (void)a; VkFramebufferCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateFramebuffer(V.dev, &c, NULL, out);
+}
+VK(vkDestroyFramebuffer, void, VkDevice d, VkFramebuffer f, const VkAllocationCallbacks *a) { (void)d; (void)a; NEED_V(vkDestroyFramebuffer); p_vkDestroyFramebuffer(V.dev, f, NULL); }
+
+// ---------- Command buffers ----------
+VK(vkCreateCommandPool, VkResult, VkDevice d, const VkCommandPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkCommandPool *out) {
+    (void)d; (void)a; VkCommandPoolCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateCommandPool(V.dev, &c, NULL, out);
+}
+VK(vkDestroyCommandPool, void, VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyCommandPool(V.dev, p, NULL); }
+VK(vkAllocateCommandBuffers, VkResult, VkDevice d, const VkCommandBufferAllocateInfo *ai, VkCommandBuffer *out) { (void)d; return vk.vkAllocateCommandBuffers(V.dev, ai, out); }
+VK(vkFreeCommandBuffers, void, VkDevice d, VkCommandPool p, uint32_t n, const VkCommandBuffer *cb) {
+    (void)d; NEED_V(vkFreeCommandBuffers); p_vkFreeCommandBuffers(V.dev, p, n, cb);
+}
+VK(vkBeginCommandBuffer, VkResult, VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) {
+    VkCommandBufferBeginInfo c = *bi; c.pNext = NULL; return vk.vkBeginCommandBuffer(cb, &c);
+}
+VK(vkEndCommandBuffer, VkResult, VkCommandBuffer cb) { return vk.vkEndCommandBuffer(cb); }
+VK(vkResetCommandBuffer, VkResult, VkCommandBuffer cb, VkCommandBufferResetFlags f) { return vk.vkResetCommandBuffer(cb, f); }
+
+VK(vkCmdBeginRenderPass, void, VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents contents) {
+    VkRenderPassBeginInfo c = *bi; c.pNext = NULL; NEED_V(vkCmdBeginRenderPass); p_vkCmdBeginRenderPass(cb, &c, contents);
+}
+VK(vkCmdEndRenderPass, void, VkCommandBuffer cb) { NEED_V(vkCmdEndRenderPass); p_vkCmdEndRenderPass(cb); }
+VK(vkCmdBindPipeline, void, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) { NEED_V(vkCmdBindPipeline); p_vkCmdBindPipeline(cb, bp, p); }
+VK(vkCmdBindDescriptorSets, void, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t first, uint32_t n,
+   const VkDescriptorSet *sets, uint32_t nd, const uint32_t *dyn) {
+    NEED_V(vkCmdBindDescriptorSets); p_vkCmdBindDescriptorSets(cb, bp, l, first, n, sets, nd, dyn);
+}
+VK(vkCmdBindVertexBuffers, void, VkCommandBuffer cb, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *off) {
+    NEED_V(vkCmdBindVertexBuffers); p_vkCmdBindVertexBuffers(cb, first, n, b, off);
+}
+VK(vkCmdBindIndexBuffer, void, VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkIndexType t) {
+    NEED_V(vkCmdBindIndexBuffer); p_vkCmdBindIndexBuffer(cb, b, off, t);
+}
+VK(vkCmdSetViewport, void, VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport *v) { NEED_V(vkCmdSetViewport); p_vkCmdSetViewport(cb, first, n, v); }
+VK(vkCmdSetScissor, void, VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D *r) { NEED_V(vkCmdSetScissor); p_vkCmdSetScissor(cb, first, n, r); }
+VK(vkCmdDraw, void, VkCommandBuffer cb, uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) { NEED_V(vkCmdDraw); p_vkCmdDraw(cb, v, i, fv, fi); }
+VK(vkCmdDrawIndexed, void, VkCommandBuffer cb, uint32_t i, uint32_t n, uint32_t fi, int32_t vo, uint32_t fv) {
+    NEED_V(vkCmdDrawIndexed); p_vkCmdDrawIndexed(cb, i, n, fi, vo, fv);
+}
+VK(vkCmdPushConstants, void, VkCommandBuffer cb, VkPipelineLayout l, VkShaderStageFlags s, uint32_t off, uint32_t n, const void *d) {
+    NEED_V(vkCmdPushConstants); p_vkCmdPushConstants(cb, l, s, off, n, d);
+}
+VK(vkCmdPipelineBarrier, void, VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags dep,
+   uint32_t nm, const VkMemoryBarrier *mb, uint32_t nb, const VkBufferMemoryBarrier *bb, uint32_t ni, const VkImageMemoryBarrier *ib) {
+    NEED_V(vkCmdPipelineBarrier); p_vkCmdPipelineBarrier(cb, src, dst, dep, nm, mb, nb, bb, ni, ib);
+}
+VK(vkCmdCopyImage, void, VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageCopy *r) {
+    NEED_V(vkCmdCopyImage); p_vkCmdCopyImage(cb, s, sl, d, dl, n, r);
+}
+VK(vkCmdCopyImageToBuffer, void, VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkBuffer d, uint32_t n, const VkBufferImageCopy *r) {
+    NEED_V(vkCmdCopyImageToBuffer); p_vkCmdCopyImageToBuffer(cb, s, sl, d, n, r);
+}
+VK(vkCmdBeginQuery, void, VkCommandBuffer cb, VkQueryPool p, uint32_t q, VkQueryControlFlags f) { NEED_V(vkCmdBeginQuery); p_vkCmdBeginQuery(cb, p, q, f); }
+VK(vkCmdEndQuery, void, VkCommandBuffer cb, VkQueryPool p, uint32_t q) { NEED_V(vkCmdEndQuery); p_vkCmdEndQuery(cb, p, q); }
+VK(vkCmdResetQueryPool, void, VkCommandBuffer cb, VkQueryPool p, uint32_t f, uint32_t n) { NEED_V(vkCmdResetQueryPool); p_vkCmdResetQueryPool(cb, p, f, n); }
+VK(vkCmdWriteTimestamp, void, VkCommandBuffer cb, VkPipelineStageFlagBits s, VkQueryPool p, uint32_t q) {
+    NEED_V(vkCmdWriteTimestamp); p_vkCmdWriteTimestamp(cb, s, p, q);
+}
+
+// ---------- Submission and synchronisation ----------
+VK(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) {
+    (void)q; return vk.vkQueueSubmit(V.q, n, si, f);
+}
+VK(vkQueueWaitIdle, VkResult, VkQueue q) { (void)q; NEED_R(vkQueueWaitIdle); return p_vkQueueWaitIdle(V.q); }
+VK(vkDeviceWaitIdle, VkResult, VkDevice d) { (void)d; return vk.vkDeviceWaitIdle(V.dev); }
+VK(vkCreateFence, VkResult, VkDevice d, const VkFenceCreateInfo *ci, const VkAllocationCallbacks *a, VkFence *out) {
+    (void)d; (void)a; return vk.vkCreateFence(V.dev, ci, NULL, out);
+}
+VK(vkDestroyFence, void, VkDevice d, VkFence f, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyFence(V.dev, f, NULL); }
+VK(vkResetFences, VkResult, VkDevice d, uint32_t n, const VkFence *f) { (void)d; return vk.vkResetFences(V.dev, n, f); }
+VK(vkGetFenceStatus, VkResult, VkDevice d, VkFence f) { (void)d; return vk.vkGetFenceStatus(V.dev, f); }
+VK(vkWaitForFences, VkResult, VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t ns) {
+    (void)d; return vk.vkWaitForFences(V.dev, n, f, all, ns);
+}
+VK(vkCreateSemaphore, VkResult, VkDevice d, const VkSemaphoreCreateInfo *ci, const VkAllocationCallbacks *a, VkSemaphore *out) {
+    (void)d; (void)a; VkSemaphoreCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateSemaphore(V.dev, &c, NULL, out);
+}
+VK(vkDestroySemaphore, void, VkDevice d, VkSemaphore s, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroySemaphore(V.dev, s, NULL); }
+VK(vkCreateQueryPool, VkResult, VkDevice d, const VkQueryPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkQueryPool *out) {
+    (void)d; (void)a; NEED_R(vkCreateQueryPool); VkQueryPoolCreateInfo c = *ci; c.pNext = NULL; return p_vkCreateQueryPool(V.dev, &c, NULL, out);
+}
+VK(vkDestroyQueryPool, void, VkDevice d, VkQueryPool p, const VkAllocationCallbacks *a) { (void)d; (void)a; NEED_V(vkDestroyQueryPool); p_vkDestroyQueryPool(V.dev, p, NULL); }
+VK(vkGetQueryPoolResults, VkResult, VkDevice d, VkQueryPool p, uint32_t first, uint32_t n, size_t sz, void *out, VkDeviceSize stride, VkQueryResultFlags f) {
+    (void)d; NEED_R(vkGetQueryPoolResults); return p_vkGetQueryPoolResults(V.dev, p, first, n, sz, out, stride, f);
+}
+
+// ---------- Swapchain and present ----------
+// The game's VI surface is a token; the real swapchain is made over the launcher's ANativeWindow. One swapchain at a
+// time is enough for bring-up; the game's own VkSwapchainKHR handle is ignored and ours is returned instead.
+static VkSurfaceKHR g_surface;
+static VkSwapchainKHR g_swap;
+static VkImage g_img[8];
+static uint32_t g_nimg, g_w, g_h;
+static VkFormat g_fmt;
+static int dv_surface(void) {
+    if (g_surface) return 1;
+    ANativeWindow *w = vka_window();
+    if (!w || !V.has_android_surface) { DVRED("direct vk: no ANativeWindow for the swapchain"); return 0; }
+    VkAndroidSurfaceCreateInfoKHR ai = {VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, .window = w};
+    VkResult r = vk.vkCreateAndroidSurfaceKHR(V.inst, &ai, NULL, &g_surface);
+    if (r) { DVRED("direct vk: vkCreateAndroidSurfaceKHR %d", r); return 0; }
+    return 1;
+}
+VK(vkCreateSwapchainKHR, VkResult, VkDevice d, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out) {
+    (void)d; (void)a;
+    if (!dv_surface()) return VK_ERROR_SURFACE_LOST_KHR;
+    if (g_swap) vk.vkDestroySwapchainKHR(V.dev, g_swap, NULL);
+    g_w = ANativeWindow_getWidth(vka_window()); g_h = ANativeWindow_getHeight(vka_window());
+    if (!g_w || !g_h) { g_w = ci->imageExtent.width; g_h = ci->imageExtent.height; }
+    VkSurfaceFormatKHR formats[16]; uint32_t nf = 16;
+    vk.vkGetPhysicalDeviceSurfaceFormatsKHR(V.pd, g_surface, &nf, formats);
+    g_fmt = nf ? formats[0].format : ci->imageFormat;
+    VkSurfaceCapabilitiesKHR caps;
+    vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(V.pd, g_surface, &caps);
+    VkSwapchainCreateInfoKHR c = *ci;
+    c.surface = g_surface; c.imageFormat = g_fmt; c.imageColorSpace = nf ? formats[0].colorSpace : ci->imageColorSpace;
+    c.imageExtent = (VkExtent2D){g_w, g_h}; c.preTransform = caps.currentTransform;
+    c.pNext = NULL; c.oldSwapchain = VK_NULL_HANDLE;
+    VkResult r = vk.vkCreateSwapchainKHR(V.dev, &c, NULL, &g_swap);
+    if (r) { DVRED("direct vk: vkCreateSwapchainKHR %d", r); return r; }
+    g_nimg = 0; vk.vkGetSwapchainImagesKHR(V.dev, g_swap, &g_nimg, NULL);
+    if (g_nimg > 8) g_nimg = 8;
+    vk.vkGetSwapchainImagesKHR(V.dev, g_swap, &g_nimg, g_img);
+    DVLOG("swapchain %ux%u format %d, %u images", g_w, g_h, g_fmt, g_nimg);
+    *out = g_swap; return VK_SUCCESS;
+}
+VK(vkDestroySwapchainKHR, void, VkDevice d, VkSwapchainKHR s, const VkAllocationCallbacks *a) { (void)d; (void)s; (void)a; }
+VK(vkGetSwapchainImagesKHR, VkResult, VkDevice d, VkSwapchainKHR s, uint32_t *n, VkImage *img) {
+    (void)d; (void)s;
+    if (!img) { *n = g_nimg; return VK_SUCCESS; }
+    uint32_t k = *n < g_nimg ? *n : g_nimg;
+    for (uint32_t i = 0; i < k; i++) img[i] = g_img[i];
+    *n = k; return k < g_nimg ? VK_INCOMPLETE : VK_SUCCESS;
+}
+VK(vkAcquireNextImageKHR, VkResult, VkDevice d, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence f, uint32_t *out) {
+    (void)d; (void)s; return vk.vkAcquireNextImageKHR(V.dev, g_swap, timeout, sem, f, out);
+}
+VK(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {
+    (void)q; VkPresentInfoKHR c = *pi; c.swapchainCount = 1; c.pSwapchains = &g_swap; c.pNext = NULL;
+    return vk.vkQueuePresentKHR(V.q, &c);
+}
+
+// Everything else the console driver exposes is left to the named unimplemented stubs for now; the list grows as
+// runs on the phone show which of these Hagi actually reaches (dm/games/010099C022B96000/README.md).

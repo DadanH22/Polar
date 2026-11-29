@@ -60,6 +60,8 @@ void nxhost_set_window(ANativeWindow *w) {
 // ---------- Swapchain ----------
 enum { NFRAME = 3, MAXIMG = 8, PQ = 8, PRING = 512 };
 static ANativeWindow *g_win; static VkSurfaceKHR g_surf; static VkSwapchainKHR g_swap; static VkFormat g_swap_fmt; static VkExtent2D g_ext;
+// The direct-Vulkan front end (hle_vk_android.c) makes its own swapchain over the same window; it needs no reference, only the pointer.
+ANativeWindow *vka_window(void) { return g_win ? g_win : g_win_new; }
 static VkImage g_simg[MAXIMG]; static VkSemaphore g_sdone[MAXIMG]; static uint32_t g_nimg;
 static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int used; } g_fr[NFRAME];
 static VkCommandPool g_ppool; static unsigned g_fi;
