@@ -479,11 +479,18 @@ VK(vkCreateSwapchainKHR, VkResult, VkDevice d, const VkSwapchainCreateInfoKHR *c
     if (!g_w || !g_h) { g_w = ci->imageExtent.width; g_h = ci->imageExtent.height; }
     VkSurfaceFormatKHR formats[16]; uint32_t nf = 16;
     vk.vkGetPhysicalDeviceSurfaceFormatsKHR(V.pd, g_surface, &nf, formats);
-    g_fmt = nf ? formats[0].format : ci->imageFormat;
+    // Keep the format the game asked for: its own assert checks the swapchain's image format (main+0x4d26e0), and the
+    // console driver's B8G8R8A8_UNORM is also supported by the phone surface. Only fall back when the surface lacks it.
+    g_fmt = ci->imageFormat; VkColorSpaceKHR space = ci->imageColorSpace;
+    int found = 0;
+    for (uint32_t i = 0; i < nf; i++) if (formats[i].format == ci->imageFormat && formats[i].colorSpace == ci->imageColorSpace) {
+        g_fmt = formats[i].format; space = formats[i].colorSpace; found = 1; break;
+    }
+    if (!found && nf) { g_fmt = formats[0].format; space = formats[0].colorSpace; }
     VkSurfaceCapabilitiesKHR caps;
     vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(V.pd, g_surface, &caps);
     VkSwapchainCreateInfoKHR c = *ci;
-    c.surface = g_surface; c.imageFormat = g_fmt; c.imageColorSpace = nf ? formats[0].colorSpace : ci->imageColorSpace;
+    c.surface = g_surface; c.imageFormat = g_fmt; c.imageColorSpace = space;
     c.imageExtent = (VkExtent2D){g_w, g_h}; c.preTransform = caps.currentTransform;
     c.pNext = NULL; c.oldSwapchain = VK_NULL_HANDLE;
     VkResult r = vk.vkCreateSwapchainKHR(V.dev, &c, NULL, &g_swap);
