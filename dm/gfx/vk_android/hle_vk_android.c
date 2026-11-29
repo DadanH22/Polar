@@ -191,7 +191,7 @@ VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, VkResult, VkPhysicalDevice pd, VkS
     memset(c, 0, sizeof *c);
     c->minImageCount = 2; c->maxImageCount = 4;
     c->currentExtent = (VkExtent2D){1280, 720}; c->minImageExtent = (VkExtent2D){1, 1}; c->maxImageExtent = (VkExtent2D){1920, 1080};
-    c->maxImageArrayLayers = 1; c->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    c->maxImageArrayLayers = 1; c->currentTransform = VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR;
     c->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR;
     c->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     c->supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -491,9 +491,12 @@ VK(vkCreateSwapchainKHR, VkResult, VkDevice d, const VkSwapchainCreateInfoKHR *c
     vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(V.pd, g_surface, &caps);
     VkSwapchainCreateInfoKHR c = *ci;
     c.surface = g_surface; c.imageFormat = g_fmt; c.imageColorSpace = space;
-    c.imageExtent = (VkExtent2D){g_w, g_h}; c.preTransform = caps.currentTransform;
+    c.imageExtent = (VkExtent2D){g_w, g_h}; c.preTransform = ci->preTransform;
     c.pNext = NULL; c.oldSwapchain = VK_NULL_HANDLE;
     VkResult r = vk.vkCreateSwapchainKHR(V.dev, &c, NULL, &g_swap);
+    if (r && c.preTransform != caps.currentTransform) {   // a phone surface may not list INHERIT: retry with its own transform
+        c.preTransform = caps.currentTransform; r = vk.vkCreateSwapchainKHR(V.dev, &c, NULL, &g_swap);
+    }
     if (r) { DVRED("direct vk: vkCreateSwapchainKHR %d", r); return r; }
     g_nimg = 0; vk.vkGetSwapchainImagesKHR(V.dev, g_swap, &g_nimg, NULL);
     if (g_nimg > 8) g_nimg = 8;
