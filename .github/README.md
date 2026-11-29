@@ -46,6 +46,7 @@ The [games table](../dm/games/README.md#games) lists every title the app knows a
 | [Super Mario Bros. Wonder](../dm/games/010015100B514000/README.md) | 1.2.1 | `010015100B514000` |
 | [DRAGON QUEST XI S: Echoes of an Elusive Age – Definitive Edition](../dm/games/01006C300E9F0000/README.md) | 1.0.4 | `01006C300E9F0000` |
 | [Pokémon Violet](../dm/games/01008F6008C5E000/README.md) | 1.0.0 | `01008F6008C5E000` |
+| [Mario Kart 8 Deluxe](../dm/games/0100152000022000/README.md) | 4.0.1 | `0100152000022000` |
 
 ## Licence and credits
 
