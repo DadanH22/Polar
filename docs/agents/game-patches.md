@@ -78,6 +78,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | Pokopia native 4:3 UI and camera variant (VARIANT_CUTS['43'] and OBS 30|3..5 in main v2.0.1) | rendering | blocked: one build on hand; future updates require offset and original-word validation | checked: main 76a489f3bd3642fa5e18bd83d32c98ba (kg175 disassembly & rewriter validation) | 1 | [Pokemon Pokopia](../../dm/games/0400A3A01EE4C000/README.md) | hook offsets (0x9131a8, 0x1f853dc, 0x1f71dc0, 0x1f72270, 0x1f84fac/b4) and ScreenLayout pane offsets belong to this exact build |
 | `build` → `game` | scene size: the scenes drawn below the smallest size the graphics scales give (Game settings > Resolution, Phone 540p) | rendering | blocked: one build on hand; the join could be found by function fingerprint (the 4/5 and 2/3 multiplies after GetCurrentGraphicsScale) | judgement | 1 | [Mario Tennis Fever](../../dm/games/0400D4201C6EA000/README.md) | the size function is the game's own code at a fixed address of this build; no Horizon query gives a smaller size |
 | `build` → `game` | shadow range: the dynamic shadow's last cascade split capped (Game settings > Advanced > Shadow range, DM_OOT_SHADOW_RANGE) | frame rate | blocked: one build on hand; the cascade fit is plain agl code and could be found by function fingerprint | judgement | 1 | [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) | a per-game rule because no general one can do it: the host sees the depth passes' draws, not the slices the game fits its cascades to; the split array is agl's, the gate a fixed address of this build |
+| `build` → `game` | swapchain assert trap → ret | runtime | blocked: open: the values the game wants are only partly reproduced by the direct-Vulkan front end | checked: the trap is `brk #0` at main+0x4d26e0 in the 1.3.1 build whose ID is the row above; no other build on hand | 1 | [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md) | the game's own assert on console-only swapchain values; the host cannot make a phone surface report them exactly, so the trap is the only reachable place to change |
 | `build` → `game` | Texture Pool x2: optional larger initial graphics allocation | memory | blocked: one full build ID and allocator call verified | judgement | 1 | [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) | the allocator is in the game and full-scale rendering can exhaust the original pool |
 | `build` → `game` | the allocators' NaN fill of new blocks: off | memory | blocked: one build of program 1; program 0 not yet checked for the same fill | checked: the five fill sites (movn w9, #0x8040, lsl #16 in main) and their no-fill checks, 2026-11-14 | 1 | [Kirby and the Forgotten Land - Nintendo Switch 2 Edition](../../dm/games/04004D300C5AE001/README.md) | HAL's allocator wrappers; a function-matched rule could carry it over the game's updates and to program 0 if its allocators fill as well |
 | `build` → `game` | 60 fps intervals and dynamic-resolution constants | frame rate | kept: 1.0.3 (v131072) is the newest update of both releases and likely their last: a function match would serve no other build; the rewriter would also need matched rules that write fixups and declare capabilities, a new mechanism (2026-11-09) | checked: both releases' mains, where the host's rows for them were found; the global main's sites mapped into ASTRAL CHAIN and Bayonetta 1-3 (2026-11-09) | 2 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](../../dm/games/010056B015FE8000/README.md); [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](../../dm/games/0100B8E016F76000/README.md) | the game's own constants; the Asian release's function is the global one's 0x13c0 further on, so one function-matched rule could serve both releases. No PlatinumGames sibling shares the code: none of its sites has an exact match in ASTRAL CHAIN or Bayonetta 1-3 (nso_fnmap, 2026-11-09) |
@@ -136,6 +137,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [South Park: The Stick of Truth](#south-park-the-stick-of-truth) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Super Mario Bros. Wonder - Nintendo Switch 2 Edition](#super-mario-bros-wonder---nintendo-switch-2-edition) | 1 | 0 | 0 | 0 | 0 | `build` → `host` |
+| [Super Mario Galaxy](#super-mario-galaxy) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 11 | 0 | 0 | 1 | 0 | `game` |
 | [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 1 | 0 | 0 | 2 | 0 | `game` |
 | [Teenage Mutant Ninja Turtles: Shredder's Revenge](#teenage-mutant-ninja-turtles-shredders-revenge) | 0 | 0 | 0 | 1 | 0 | `game` |
@@ -778,6 +780,15 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **1.2.1 `main`** `ec47e6f8…` ([patches.py:11](../../dm/games/040015100B514001/patches.py#L11))
   - cut `+0x130514`: resource heap size: adds w0,w8,#8 -> adds w0,w8,#0x4000 (ExpHeap size +16 KB - 8)
 
+### Super Mario Galaxy
+
+[Super Mario Galaxy](../../dm/games/010099C022B96000/README.md), `010099C022B96000`, [patches.py](../../dm/games/010099C022B96000/patches.py).
+
+- **`build` → `game`**, runtime, blocked: open: the values the game wants are only partly reproduced by the direct-Vulkan front end, checked: the trap is `brk #0` at main+0x4d26e0 in the 1.3.1 build whose ID is the row above; no other build on hand: swapchain assert trap → ret. The game's own assert on console-only swapchain values; the host cannot make a phone surface report them exactly, so the trap is the only reachable place to change
+
+- **1.3.1 `main`** `9d08cadc…` ([patches.py:8](../../dm/games/010099C022B96000/patches.py#L8))
+  - cut `+0x4d26e0`: swapchain assert trap → ret (workaround, open: the Android surface differs)
+
 ### Super Smash Bros. Ultimate
 
 [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md), `01006A800016E000`, [patches.py](../../dm/games/01006A800016E000/patches.py).
@@ -965,6 +976,8 @@ Cuts of Nintendo SDK `sdk` builds ([sdk_patches.py](../../dm/tools/sdk_patches.p
   - cut `+0x93dfc`: VammManager node area limit: 1 GB to 64 MB
   - cut `+0x93e8c`: VammManager occupied node area: 1 GB to 64 MB
   - cut `+0x93fe0`: AllocateAddressRegion: align regions of 1 GB and more to 32 MB
+- **sdk** `60751516…` ([sdk_patches.py:24](../../dm/tools/sdk_patches.py#L24)): Boomerang Fu 1.3.7, Donkey Kong Country Returns HD 1.1.0, Monster Train 2 1.1.1, SUPER ROBOT WARS Y 1.4.1, Super Mario Galaxy 1.3.1, Super Mario Galaxy 2 1.4.0
+  - cut `+0x11f5b0`: SDK nnmem debug break → ret (workaround, open)
 
 ### SDK-wide function-matched rules
 

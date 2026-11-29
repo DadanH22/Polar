@@ -14,6 +14,7 @@ uint64_t vka_swap(void);                       // VkSwapchainKHR, as an integer 
 uint32_t vka_swap_images(uint64_t *out, uint32_t n);   // VkImage values
 uint32_t vka_swap_format(void);                // VkFormat
 void vka_swap_extent(uint32_t *w, uint32_t *h);
+void vka_present_direct(int on);              // pause the replay's present while a direct-Vulkan game owns the swapchain
 // No game needed: sets the window, then clears a texture in placed guest memory to a colour through the NVN replay (records, submit, fence), reads two texels back through a
 // texture→buffer copy, and presents it for frames frames (the colour goes round the hues every 6 s). Returns 0 when every step worked; the log lines start with "[vk] selftest".
 // Also run when NXHOST_VK_SELFTEST=<frames> is set at the first nxhost_set_window, on a thread of its own

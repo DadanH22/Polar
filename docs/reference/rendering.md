@@ -1282,6 +1282,13 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades; Super Mario Galax
 - **Cause:** two geometry shaders (GX points and lines expanded to quads) are not translated (Metal has no geometry stage).
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md).
 
+### Vulkan games on Android need a direct `vk*` host, not the NVN → Vulkan replay
+
+- **Symptom:** (Android) a game whose `main` imports `vk*` functions instead of NVN stops before its first frame; its imports resolve to `UNIMPL vkCreateInstance` etc. (`android/PORTING.md`, "Stubs in this build"). Building its pack succeeds because the profile says it has no NVN shaders.
+- **Cause:** the Android host builds only the NVN → Vulkan replay (`dm/gfx/vk_android`); the layer that answers direct Vulkan calls, `dm/gfx/vk/hle_vk.m`, is Apple/Metal-only. The game's own ARM64 code runs on the phone, so it still generates its SPIR-V — but nobody answers the `vk*` imports that consume it.
+- **Fix:** (in progress) `dm/gfx/vk_android/hle_vk_android.c` registers the game's `vk*` names in the host's `swhle` table and forwards them to the phone driver through the replay's device and PFN table. It shares the replay's swapchain, defers render-pass ends around Hagi's draws and in-pass copies, and drives presentation from the host because the game never reaches its own present hook. `DM_VK_DIRECT=1` gates it; `DM_VK_CAPTURE=<dir>` writes the guest-generated SPIR-V on Android too. The phone run reaches a frame loop with audio and captures 59 modules; the picture is still black (open).
+- **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md) (`010099C022B96000`, 2026-11-30).
+
 ## OpenGL layer
 
 Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.4.0) and Balatro (LÖVE 11.4, "love-nx", with SDL and LuaJIT) render with **NVIDIA's desktop OpenGL 4.5 core profile through EGL**, not NVN. The host implements GL itself on Metal (`dm/gfx/gl/hle_gl.m`), as it does Vulkan for Hades; NVIDIA's GL driver (`subsdk0`) is not loaded. Balatro's graphics module is LÖVE's own OpenGL backend, so its choices follow what the context reports.

@@ -61,6 +61,9 @@ void nxhost_set_window(ANativeWindow *w) {
 enum { NFRAME = 3, MAXIMG = 8, PQ = 8, PRING = 512 };
 static ANativeWindow *g_win; static VkSurfaceKHR g_surf; static VkSwapchainKHR g_swap; static VkFormat g_swap_fmt; static VkExtent2D g_ext;
 static VkImage g_simg[MAXIMG]; static VkSemaphore g_sdone[MAXIMG]; static uint32_t g_nimg;
+static _Atomic int g_direct_pause;
+// While a direct-Vulkan game owns the shared swapchain, the replay must not present its own (empty) frames over it.
+void vka_present_direct(int on) { atomic_store(&g_direct_pause, on); if (on) vka_queue_idle(); }
 // The direct-Vulkan front end (hle_vk_android.c) draws into the replay's own swapchain instead of making a second one
 // over the same window (which races with window_take and returns VK_ERROR_SURFACE_LOST_KHR).
 ANativeWindow *vka_window(void) { return g_win ? g_win : g_win_new; }
@@ -1028,6 +1031,12 @@ static void *present_main(void *arg) {
         if (g_win_ack != g_win_gen) { window_take(); continue; }
         pq_item it = g_pq[g_pq_read % PQ]; g_pq_read++;
         pthread_mutex_unlock(&g_pmu);
+        if (atomic_load(&g_direct_pause)) {   // a direct-Vulkan game presents this swapchain itself
+            pthread_mutex_lock(&g_pmu);
+            if (it.ticket > g_pq_done) g_pq_done = it.ticket;
+            pthread_cond_broadcast(&g_pcv);
+            continue;
+        }
         vka_img *gen[VKA_FG_MAX]; double hold = 0, out_period = 0;   // frame generation: the images shown before this frame, each for hold seconds
         int ng = g_surf ? vka_fg_frame(it.t.serial, it.has_crop ? it.crop : NULL, it.period, it.fence, (int)it.t.d.format, gen, &hold, &out_period) : 0;
         double game_period = it.period;

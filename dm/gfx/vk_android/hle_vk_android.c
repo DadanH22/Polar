@@ -60,6 +60,7 @@ static void *dv_lookup(const char *name) {
         char core[128]; if (n >= sizeof core) break;
         memcpy(core, name, n - 3); core[n - 3] = 0; name = core;
     }
+    if (getenv("DM_VK_LOG")) VLOG("lookup %s -> none", name);
     return NULL;
 }
 
@@ -406,6 +407,10 @@ static void dv_close_rp(VkCommandBuffer cb) {
         return;
     }
 }
+static int dv_rp_active(VkCommandBuffer cb) {
+    for (int i = 0; i < 128; i++) if (dv_rp_on[i] && dv_rp_cb[i] == cb) return 1;
+    return 0;
+}
 static void dv_open_rp(VkCommandBuffer cb) {
     int free_ = -1;
     for (int i = 0; i < 128; i++) if (dv_rp_cb[i] == cb && dv_rp_on[i]) { dv_close_rp(cb); break; }
@@ -431,9 +436,13 @@ VK(vkCmdBindIndexBuffer, void, VkCommandBuffer cb, VkBuffer b, VkDeviceSize off,
 }
 VK(vkCmdSetViewport, void, VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport *v) { NEED_V(vkCmdSetViewport); p_vkCmdSetViewport(cb, first, n, v); }
 VK(vkCmdSetScissor, void, VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D *r) { NEED_V(vkCmdSetScissor); p_vkCmdSetScissor(cb, first, n, r); }
-VK(vkCmdDraw, void, VkCommandBuffer cb, uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) { DVLOG("CmdDraw %u/%u", v, i); NEED_V(vkCmdDraw); p_vkCmdDraw(cb, v, i, fv, fi); }
+VK(vkCmdDraw, void, VkCommandBuffer cb, uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) {
+    DVLOG("CmdDraw %u/%u", v, i); if (!dv_rp_active(cb)) { DVRED("direct vk: draw outside a render pass skipped"); return; }
+    NEED_V(vkCmdDraw); p_vkCmdDraw(cb, v, i, fv, fi);
+}
 VK(vkCmdDrawIndexed, void, VkCommandBuffer cb, uint32_t i, uint32_t n, uint32_t fi, int32_t vo, uint32_t fv) {
-    DVLOG("CmdDrawIndexed %u/%u", i, n); NEED_V(vkCmdDrawIndexed); p_vkCmdDrawIndexed(cb, i, n, fi, vo, fv);
+    DVLOG("CmdDrawIndexed %u/%u", i, n); if (!dv_rp_active(cb)) { DVRED("direct vk: indexed draw outside a render pass skipped"); return; }
+    NEED_V(vkCmdDrawIndexed); p_vkCmdDrawIndexed(cb, i, n, fi, vo, fv);
 }
 VK(vkCmdPushConstants, void, VkCommandBuffer cb, VkPipelineLayout l, VkShaderStageFlags s, uint32_t off, uint32_t n, const void *d) {
     NEED_V(vkCmdPushConstants); p_vkCmdPushConstants(cb, l, s, off, n, d);
@@ -443,9 +452,11 @@ VK(vkCmdPipelineBarrier, void, VkCommandBuffer cb, VkPipelineStageFlags src, VkP
     NEED_V(vkCmdPipelineBarrier); p_vkCmdPipelineBarrier(cb, src, dst, dep, nm, mb, nb, bb, ni, ib);
 }
 VK(vkCmdCopyImage, void, VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageCopy *r) {
+    DVLOG("CmdCopyImage %u regions", n); if (dv_rp_active(cb)) dv_close_rp(cb);   // Vulkan forbids copies inside a pass
     NEED_V(vkCmdCopyImage); p_vkCmdCopyImage(cb, s, sl, d, dl, n, r);
 }
 VK(vkCmdCopyImageToBuffer, void, VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkBuffer d, uint32_t n, const VkBufferImageCopy *r) {
+    if (dv_rp_active(cb)) dv_close_rp(cb);
     NEED_V(vkCmdCopyImageToBuffer); p_vkCmdCopyImageToBuffer(cb, s, sl, d, n, r);
 }
 VK(vkCmdBeginQuery, void, VkCommandBuffer cb, VkQueryPool p, uint32_t q, VkQueryControlFlags f) { NEED_V(vkCmdBeginQuery); p_vkCmdBeginQuery(cb, p, q, f); }
@@ -493,8 +504,37 @@ VK(vkGetQueryPoolResults, VkResult, VkDevice d, VkQueryPool p, uint32_t first, u
 // the replay keeps presenting them, so the game's draws appear on its own frames.
 static VkSwapchainKHR g_swap;
 static VkImage g_img[8];
-static uint32_t g_nimg, g_w, g_h;
+static uint32_t g_nimg, g_w, g_h, g_last_idx;
 static VkFormat g_fmt;
+// Hagi never reaches its own vkQueuePresentKHR hook in this bring-up: it blocks on the next real acquire instead. Drive
+// the shared swapchain from the host at the display rate with the last image the game drew into.
+static void dv_sync_swap(void) {
+    uint64_t sw = vka_swap();
+    if (!sw || (VkSwapchainKHR)(uintptr_t)sw == g_swap) return;
+    g_swap = (VkSwapchainKHR)(uintptr_t)sw;
+    g_fmt = (VkFormat)vka_swap_format();
+    vka_swap_extent(&g_w, &g_h);
+    g_nimg = vka_swap_images((uint64_t *)g_img, 8);
+}
+static void *dv_present_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        usleep(16000);
+        dv_sync_swap();
+        if (!g_swap || !g_nimg) continue;
+        uint32_t idx = 0;
+        VkResult ar = vk.vkAcquireNextImageKHR(V.dev, g_swap, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &idx);
+        if (ar != VK_SUCCESS) continue;   // no image released yet; try again next frame
+        g_last_idx = idx;
+        VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1, .pSwapchains = &g_swap, .pImageIndices = &idx};
+        pthread_mutex_lock(&V.qmu);
+        VkResult pr = vk.vkQueuePresentKHR(V.q, &pi);
+        pthread_mutex_unlock(&V.qmu);
+        static int n; if ((n++ % 100) == 0) VLOG("host present idx %u -> %d", idx, pr);
+        if (pr != VK_SUCCESS) dv_sync_swap();
+    }
+    return NULL;
+}
 VK(vkCreateSwapchainKHR, VkResult, VkDevice d, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out) {
     (void)d; (void)ci; (void)a;
     for (int i = 0; i < 300 && !vka_swap(); i++) usleep(10000);   // the present thread creates it after taking the window
@@ -504,6 +544,9 @@ VK(vkCreateSwapchainKHR, VkResult, VkDevice d, const VkSwapchainCreateInfoKHR *c
     g_fmt = (VkFormat)vka_swap_format();
     vka_swap_extent(&g_w, &g_h);
     g_nimg = vka_swap_images((uint64_t *)g_img, 8);
+    vka_present_direct(1);   // the replay stops presenting its own frames; this front end drives the shared swapchain
+    static pthread_t g_pth; static int g_pth_on;
+    if (!g_pth_on) { g_pth_on = 1; pthread_create(&g_pth, NULL, dv_present_thread, NULL); }
     DVLOG("using the replay swapchain %ux%u format %d, %u images", g_w, g_h, g_fmt, g_nimg);
     *out = g_swap; return VK_SUCCESS;
 }
@@ -515,10 +558,9 @@ VK(vkGetSwapchainImagesKHR, VkResult, VkDevice d, VkSwapchainKHR s, uint32_t *n,
     for (uint32_t i = 0; i < k; i++) img[i] = g_img[i];
     *n = k; return k < g_nimg ? VK_INCOMPLETE : VK_SUCCESS;
 }
-static uint32_t g_frame;
 VK(vkAcquireNextImageKHR, VkResult, VkDevice d, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence f, uint32_t *out) {
     (void)d; (void)s; (void)timeout;
-    *out = (g_frame++) % (g_nimg ? g_nimg : 1);   // the replay owns the real acquire; hand the game an image to draw into
+    *out = g_last_idx++ % (g_nimg ? g_nimg : 1);   // non-blocking: a real acquire deadlocks once the game stops presenting
     // The game waits on these in its submits. Signal them here, as a real acquire would.
     if (sem) {
         NEED_R(vkSignalSemaphore);
@@ -534,7 +576,10 @@ VK(vkAcquireNextImageKHR, VkResult, VkDevice d, VkSwapchainKHR s, uint64_t timeo
     return VK_SUCCESS;
 }
 VK(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {
-    (void)q; (void)pi; return VK_SUCCESS;   // the replay presents its swapchain on its own thread
+    (void)q;
+    VkResult r = vk.vkQueuePresentKHR(V.q, pi);
+    if (getenv("DM_VK_LOG")) VLOG("QueuePresent -> %d, swaps %u index %u", r, pi->swapchainCount, pi->swapchainCount ? pi->pImageIndices[0] : 999);
+    return r;
 }
 
 // Everything else the console driver exposes is left to the named unimplemented stubs for now; the list grows as
