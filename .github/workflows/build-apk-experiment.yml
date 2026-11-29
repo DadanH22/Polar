@@ -3,7 +3,7 @@ name: build-apk-experiment
 
 on:
   push:
-    branches: [experimental/single-host]
+    branches: [experimental/vk-direct-android]
   workflow_dispatch:
 
 permissions:
