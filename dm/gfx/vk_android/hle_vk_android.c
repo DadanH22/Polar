@@ -49,7 +49,10 @@ static void *dv_lookup(const char *name) {
     const hle_ent *e = plat_table("swhle", &sz);
     for (int pass = 0; pass < 2; pass++) {
         for (unsigned long i = 0; i + sizeof *e <= sz; i++)   // i is an element index; sizeof *e is only the bound's byte step
-            if (!strcmp(e[i].name, name)) return e[i].fn;
+            if (!strcmp(e[i].name, name)) {
+                if (getenv("DM_VK_LOG")) VLOG("lookup %s -> %p", name, e[i].fn);
+                return e[i].fn;
+            }
         size_t n = strlen(name);   // core promotions: Hagi and its SDK ask for KHR names of functions now in core
         if (n < 3 || strcmp(name + n - 3, "KHR")) break;
         char core[128]; if (n >= sizeof core) break;
@@ -179,6 +182,7 @@ VK(vkGetPhysicalDeviceSurfaceSupportKHR, VkResult, VkPhysicalDevice pd, uint32_t
 }
 VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, VkResult, VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c) {
     (void)pd; (void)s;
+    DVLOG("GetSurfaceCapabilities -> INHERIT supported");
     VkSurfaceCapabilitiesKHR real = {0};
     if (V.has_android_surface && vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR) {
         // No Android window surface here yet (the game's surface is the VI one); report the handheld frame size the
