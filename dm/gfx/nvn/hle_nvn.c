@@ -27,6 +27,7 @@
 #endif
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <errno.h>
 #if PLAT_MAC
 #define DM_MEM_CAP_DEFAULT_GB 24
@@ -1149,6 +1150,45 @@ int prog_key_alt(const prog_t *p, unsigned st, uint8_t key[8]) {
 const uint8_t *nvn_prog_ctl(const prog_t *p, unsigned st) { prog_keys_t *k = st < 6 ? pk_get(p, 0) : NULL; return k && (k->ctl_ok >> st & 1) ? k->ctl[st] : NULL; }
 // The Android frame replayer (vka_replay.c): a captured program's stage keys (its shader data is not in the capture)
 void nvn_prog_keys_set(const prog_t *p, const uint8_t key[6][8], uint8_t ok) { prog_keys_t *k = pk_get(p, 1); memcpy(k->key, key, sizeof k->key); k->ok = ok; k->alt_ok = 0; }
+
+// DM_NVN_SHDUMP_ALL=<dir> (diagnostic): save every program stage's control and code when it is bound, rather than only the
+// stages a draw finds missing from the map (DM_NVN_SHDUMP). A control section is valid only inside this call, so this is
+// the one place a shader cache can be captured without visiting the scenes that use it. Files use the library's key and
+// are written once (a program is rebound many times a frame); a fixed table keeps that check off the file system.
+#define SHDUMP_SEEN_BITS 16
+static uint64_t g_shdump_seen[1u << SHDUMP_SEEN_BITS];
+static int shdump_seen(uint64_t k) {
+    unsigned i = (unsigned)(k * 0x9e3779b97f4a7c15ull >> (64 - SHDUMP_SEEN_BITS));
+    for (unsigned j = 0; j < 8; j++) {
+        unsigned s = (i + j) & ((1u << SHDUMP_SEEN_BITS) - 1);
+        if (!g_shdump_seen[s]) { g_shdump_seen[s] = k; return 0; }
+        if (g_shdump_seen[s] == k) return 1;
+    }
+    return 1;
+}
+static void shdump_bound(const NVNshaderData *sd) {
+    static int init; static char dir[1024];
+    if (!init) { init = 1; const char *e = getenv("DM_NVN_SHDUMP_ALL"); if (e) { snprintf(dir, sizeof dir, "%s", e); mkdir(dir, 0755); } }
+    if (!dir[0] || !sd->control || !sd->data) return;
+    uint32_t nctl, ncode; nvn_ctl_lens(sd->control, &nctl, &ncode);
+    if (nctl == 0x48) nctl = 0xd8;   // as the run-time layer does for NVN2 sections
+    if (!ncode || ncode >= (1u << 24)) return;
+    uint8_t md[8]; if (!keys_hash_ex(sd, 0, 0, md)) return;
+    uint64_t k; memcpy(&k, md, 8);
+    char key[17]; for (int j = 0; j < 8; j++) snprintf(key + j * 2, 3, "%02x", md[j]);
+    if (shdump_seen(k)) return;
+    void *code = malloc(ncode); if (!code) return;
+    // The game's UE3 allocator hands host addresses, which the guest VM reader cannot see; the Android replay reads them.
+    extern int vka_read(uint64_t, void *, size_t) __attribute__((weak));
+    int got = (vka_read && vka_read(sd->data, code, ncode)) || !plat_mem_read(sd->data, code, ncode);
+    if (!got) { free(code); return; }
+    char path[1200]; FILE *f;
+    snprintf(path, sizeof path, "%s/%s.ctl", dir, key);
+    if ((f = fopen(path, "wb"))) { fwrite(sd->control, 1, nctl, f); fclose(f); }
+    snprintf(path, sizeof path, "%s/%s.code", dir, key);
+    if ((f = fopen(path, "wb"))) { fwrite(code, 1, ncode, f); fclose(f); }
+    free(code);
+}
 NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
     prog_t *o = (prog_t *)p;
     if (n < 0 || n > 6) { LOG("[RED] ProgramSetShaders stage count %d", n); return 0; }
@@ -1163,6 +1203,7 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
         if (keys_hash_ex(&sd[i], 1, 0, k->key[i])) k->ok |= (uint8_t)(1u << i);
         if (keys_hash_ex(&sd[i], 1, 1, k->alt_key[i])) k->alt_ok |= (uint8_t)(1u << i);
         if (sd[i].control && nvn2_ctl(sd[i].control)) { memcpy(k->ctl[i], sd[i].control, PROG_CTL_LEN); k->ctl_ok |= (uint8_t)(1u << i); }
+        shdump_bound(&sd[i]);
         // Diagnostic: trace the loader of selected shader keys (comma-separated hex).
         if (trace && (k->ok & (1u << i))) {
             char key[17]; for (int j = 0; j < 8; j++) snprintf(key + j * 2, 3, "%02x", k->key[i][j]);
