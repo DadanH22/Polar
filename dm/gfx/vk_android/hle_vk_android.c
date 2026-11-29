@@ -26,6 +26,14 @@
 // A hook is off until DM_VK_DIRECT is set: the same binary builds for the NVN games, which must not see half a Vulkan driver.
 static int dv_on(void) { static int on = -1; if (on < 0) on = getenv("DM_VK_DIRECT") && strcmp(getenv("DM_VK_DIRECT"), "0"); return on; }
 static void dv_close_rp(VkCommandBuffer cb);
+static void dv_resume_rp(VkCommandBuffer cb);
+static int dv_is_swap_image(VkImage img);
+static int dv_is_swap_view(VkImageView v);
+static int dv_is_swap_fb(VkFramebuffer f);
+static VkImageView dv_swap_view[256]; static int dv_nview;
+static VkFramebuffer dv_swap_fb[64]; static int dv_nfb;
+static int dv_is_swap_view(VkImageView v) { for (int i = 0; i < dv_nview; i++) if (dv_swap_view[i] == v) return 1; return 0; }
+static int dv_is_swap_fb(VkFramebuffer f) { for (int i = 0; i < dv_nfb; i++) if (dv_swap_fb[i] == f) return 1; return 0; }
 
 #define VK(name, ret, ...) HLE(#name, ret, hk_##name, __VA_ARGS__)
 #define STUB(name, ret, ...) VK(name, ret, __VA_ARGS__) { (void)dv_on(); DVRED("direct vk: %s not implemented", #name); return (ret)0; }
@@ -283,7 +291,13 @@ VK(vkCreateImage, VkResult, VkDevice d, const VkImageCreateInfo *ci, const VkAll
 VK(vkDestroyImage, void, VkDevice d, VkImage i, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyImage(V.dev, i, NULL); }
 VK(vkBindImageMemory, VkResult, VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize off) { (void)d; return vk.vkBindImageMemory(V.dev, i, m, off); }
 VK(vkCreateImageView, VkResult, VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *out) {
-    (void)d; (void)a; VkImageViewCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateImageView(V.dev, &c, NULL, out);
+    (void)d; (void)a;
+    int sw = dv_is_swap_image(ci->image);
+    if (getenv("DM_VK_LOG")) VLOG("ImageView of %p swap=%d format=%d", (void *)(uintptr_t)ci->image, sw, ci->format);
+    VkImageViewCreateInfo c = *ci; c.pNext = NULL;
+    VkResult r = vk.vkCreateImageView(V.dev, &c, NULL, out);
+    if (r == VK_SUCCESS && sw && dv_nview < 256) dv_swap_view[dv_nview++] = *out;
+    return r;
 }
 VK(vkDestroyImageView, void, VkDevice d, VkImageView v, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyImageView(V.dev, v, NULL); }
 VK(vkCreateSampler, VkResult, VkDevice d, const VkSamplerCreateInfo *ci, const VkAllocationCallbacks *a, VkSampler *out) {
@@ -369,12 +383,45 @@ VK(vkCreateComputePipelines, VkResult, VkDevice d, VkPipelineCache cache, uint32
     return VK_SUCCESS;
 }
 VK(vkDestroyPipeline, void, VkDevice d, VkPipeline p, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyPipeline(V.dev, p, NULL); }
+// A render pass with LOAD instead of CLEAR, to resume a pass after a copy the game issued in the middle of it.
+static VkRenderPass dv_rp_orig[128], dv_rp_twin[128]; static int dv_nrp;
+static VkRenderPass dv_twin(VkRenderPass rp) {
+    for (int i = 0; i < dv_nrp; i++) if (dv_rp_orig[i] == rp) return dv_rp_twin[i];
+    return VK_NULL_HANDLE;
+}
 VK(vkCreateRenderPass, VkResult, VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
-    (void)d; (void)a; VkRenderPassCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateRenderPass(V.dev, &c, NULL, out);
+    (void)d; (void)a;
+    VkRenderPassCreateInfo c = *ci; c.pNext = NULL;
+    VkResult r = vk.vkCreateRenderPass(V.dev, &c, NULL, out);
+    if (r == VK_SUCCESS && dv_nrp < 128 && ci->attachmentCount) {
+        uint32_t n = ci->attachmentCount;
+        VkAttachmentDescription *ad = calloc(n, sizeof *ad);
+        if (ad) {
+            for (uint32_t i = 0; i < n; i++) {
+                ad[i] = ci->pAttachments[i];
+                ad[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                ad[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                ad[i].initialLayout = ad[i].finalLayout;
+            }
+            VkRenderPassCreateInfo lc = c; lc.pAttachments = ad;
+            VkRenderPass twin = VK_NULL_HANDLE;
+            if (vk.vkCreateRenderPass(V.dev, &lc, NULL, &twin) == VK_SUCCESS) {
+                dv_rp_orig[dv_nrp] = *out; dv_rp_twin[dv_nrp] = twin; dv_nrp++;
+            }
+            free(ad);
+        }
+    }
+    return r;
 }
 VK(vkDestroyRenderPass, void, VkDevice d, VkRenderPass p, const VkAllocationCallbacks *a) { (void)d; (void)a; NEED_V(vkDestroyRenderPass); p_vkDestroyRenderPass(V.dev, p, NULL); }
 VK(vkCreateFramebuffer, VkResult, VkDevice d, const VkFramebufferCreateInfo *ci, const VkAllocationCallbacks *a, VkFramebuffer *out) {
-    (void)d; (void)a; VkFramebufferCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateFramebuffer(V.dev, &c, NULL, out);
+    (void)d; (void)a;
+    int sw = ci->attachmentCount && ci->pAttachments && dv_is_swap_view(ci->pAttachments[0]);
+    if (getenv("DM_VK_LOG")) VLOG("Framebuffer %u attachments %ux%u swap=%d", ci->attachmentCount, ci->width, ci->height, sw);
+    VkFramebufferCreateInfo c = *ci; c.pNext = NULL;
+    VkResult r = vk.vkCreateFramebuffer(V.dev, &c, NULL, out);
+    if (r == VK_SUCCESS && sw && dv_nfb < 64) dv_swap_fb[dv_nfb++] = *out;
+    return r;
 }
 VK(vkDestroyFramebuffer, void, VkDevice d, VkFramebuffer f, const VkAllocationCallbacks *a) { (void)d; (void)a; NEED_V(vkDestroyFramebuffer); p_vkDestroyFramebuffer(V.dev, f, NULL); }
 
@@ -399,6 +446,8 @@ VK(vkResetCommandBuffer, VkResult, VkCommandBuffer cb, VkCommandBufferResetFlags
 static PFN_vkCmdEndRenderPass dv_end_rp;
 static VkCommandBuffer dv_rp_cb[128];
 static int dv_rp_on[128];
+static VkRenderPassBeginInfo dv_saved[128];
+static VkClearValue dv_clear[128][8];
 static void dv_close_rp(VkCommandBuffer cb) {
     for (int i = 0; i < 128; i++) if (dv_rp_on[i] && dv_rp_cb[i] == cb) {
         dv_rp_on[i] = 0;
@@ -411,14 +460,34 @@ static int dv_rp_active(VkCommandBuffer cb) {
     for (int i = 0; i < 128; i++) if (dv_rp_on[i] && dv_rp_cb[i] == cb) return 1;
     return 0;
 }
-static void dv_open_rp(VkCommandBuffer cb) {
+static void dv_open_rp(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi) {
     int free_ = -1;
     for (int i = 0; i < 128; i++) if (dv_rp_cb[i] == cb && dv_rp_on[i]) { dv_close_rp(cb); break; }
     for (int i = 0; i < 128; i++) if (!dv_rp_on[i] && free_ < 0) free_ = i;
-    if (free_ >= 0) { dv_rp_cb[free_] = cb; dv_rp_on[free_] = 1; }
+    if (free_ >= 0) {
+        dv_rp_cb[free_] = cb; dv_rp_on[free_] = 1;
+        dv_saved[free_] = *bi; dv_saved[free_].pNext = NULL;
+        uint32_t nc = bi->clearValueCount < 8 ? bi->clearValueCount : 8;
+        if (nc && bi->pClearValues) memcpy(dv_clear[free_], bi->pClearValues, nc * sizeof *dv_clear[free_]);
+        dv_saved[free_].clearValueCount = nc; dv_saved[free_].pClearValues = dv_clear[free_];
+    }
+}
+static void dv_resume_rp(VkCommandBuffer cb) {
+    for (int i = 0; i < 128; i++) if (dv_rp_on[i] && dv_rp_cb[i] == cb) {
+        VkRenderPass twin = dv_twin(dv_saved[i].renderPass);
+        if (!twin) return;
+        static PFN_vkCmdBeginRenderPass begin;
+        if (!begin && V.dev) begin = (PFN_vkCmdBeginRenderPass)vk.vkGetDeviceProcAddr(V.dev, "vkCmdBeginRenderPass");
+        if (!begin) return;
+        VkRenderPassBeginInfo bi = dv_saved[i];
+        bi.renderPass = twin; bi.clearValueCount = 0; bi.pClearValues = NULL;
+        begin(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        return;
+    }
 }
 VK(vkCmdBeginRenderPass, void, VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents contents) {
-    DVLOG("CmdBeginRenderPass"); dv_open_rp(cb);
+    if (getenv("DM_VK_LOG")) VLOG("CmdBeginRenderPass fb=%p swapfb=%d", (void *)(uintptr_t)bi->framebuffer, dv_is_swap_fb(bi->framebuffer));
+    dv_open_rp(cb, bi);
     VkRenderPassBeginInfo c = *bi; c.pNext = NULL; NEED_V(vkCmdBeginRenderPass); p_vkCmdBeginRenderPass(cb, &c, contents);
 }
 VK(vkCmdEndRenderPass, void, VkCommandBuffer cb) { DVLOG("CmdEndRenderPass (deferred)"); (void)cb; }
@@ -452,12 +521,15 @@ VK(vkCmdPipelineBarrier, void, VkCommandBuffer cb, VkPipelineStageFlags src, VkP
     NEED_V(vkCmdPipelineBarrier); p_vkCmdPipelineBarrier(cb, src, dst, dep, nm, mb, nb, bb, ni, ib);
 }
 VK(vkCmdCopyImage, void, VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageCopy *r) {
-    DVLOG("CmdCopyImage %u regions", n); if (dv_rp_active(cb)) dv_close_rp(cb);   // Vulkan forbids copies inside a pass
+    if (getenv("DM_VK_LOG")) VLOG("CmdCopyImage %u regions src=%p dst=%p swap=%d", n, (void *)(uintptr_t)s, (void *)(uintptr_t)d, dv_is_swap_image(d));
+    if (dv_rp_active(cb)) { dv_close_rp(cb); }   // Vulkan forbids copies inside a pass
     NEED_V(vkCmdCopyImage); p_vkCmdCopyImage(cb, s, sl, d, dl, n, r);
+    dv_resume_rp(cb);
 }
 VK(vkCmdCopyImageToBuffer, void, VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkBuffer d, uint32_t n, const VkBufferImageCopy *r) {
     if (dv_rp_active(cb)) dv_close_rp(cb);
     NEED_V(vkCmdCopyImageToBuffer); p_vkCmdCopyImageToBuffer(cb, s, sl, d, n, r);
+    dv_resume_rp(cb);
 }
 VK(vkCmdBeginQuery, void, VkCommandBuffer cb, VkQueryPool p, uint32_t q, VkQueryControlFlags f) { NEED_V(vkCmdBeginQuery); p_vkCmdBeginQuery(cb, p, q, f); }
 VK(vkCmdEndQuery, void, VkCommandBuffer cb, VkQueryPool p, uint32_t q) { NEED_V(vkCmdEndQuery); p_vkCmdEndQuery(cb, p, q); }
@@ -473,18 +545,41 @@ VK(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFen
         VLOG("QueueSubmit %u fence %p", n, (void *)(uintptr_t)f);
         for (uint32_t i = 0; i < n; i++) VLOG("  submit %u: %u cb, %u waits, %u signals", i, si[i].commandBufferCount, si[i].waitSemaphoreCount, si[i].signalSemaphoreCount);
     }
-    return vk.vkQueueSubmit(V.q, n, si, f);
+    pthread_mutex_lock(&V.qmu);
+    VkResult r = vk.vkQueueSubmit(V.q, n, si, f);
+    pthread_mutex_unlock(&V.qmu);
+    return r;
 }
 VK(vkQueueWaitIdle, VkResult, VkQueue q) { (void)q; NEED_R(vkQueueWaitIdle); return p_vkQueueWaitIdle(V.q); }
 VK(vkDeviceWaitIdle, VkResult, VkDevice d) { (void)d; return vk.vkDeviceWaitIdle(V.dev); }
 VK(vkCreateFence, VkResult, VkDevice d, const VkFenceCreateInfo *ci, const VkAllocationCallbacks *a, VkFence *out) {
-    (void)d; (void)a; return vk.vkCreateFence(V.dev, ci, NULL, out);
+    (void)d; (void)a; VkResult r = vk.vkCreateFence(V.dev, ci, NULL, out);
+    if (getenv("DM_VK_LOG")) VLOG("CreateFence -> %p flags %d r=%d", (void *)(uintptr_t)*out, ci->flags, r);
+    return r;
 }
 VK(vkDestroyFence, void, VkDevice d, VkFence f, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyFence(V.dev, f, NULL); }
 VK(vkResetFences, VkResult, VkDevice d, uint32_t n, const VkFence *f) { (void)d; return vk.vkResetFences(V.dev, n, f); }
-VK(vkGetFenceStatus, VkResult, VkDevice d, VkFence f) { (void)d; return vk.vkGetFenceStatus(V.dev, f); }
+VK(vkGetFenceStatus, VkResult, VkDevice d, VkFence f) {
+    (void)d; VkResult r = vk.vkGetFenceStatus(V.dev, f);
+    if (getenv("DM_VK_LOG")) VLOG("GetFenceStatus %p -> %d", (void *)(uintptr_t)f, r);
+    return r;
+}
 VK(vkWaitForFences, VkResult, VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t ns) {
-    (void)d; return vk.vkWaitForFences(V.dev, n, f, all, ns);
+    (void)d;
+    // Turnip returns VK_ERROR_DEVICE_LOST from vkWaitForFences here although the fences are valid and later submits
+    // succeed. Poll the fence status instead, which is the same answer without that driver behaviour.
+    uint64_t start = now_ns();
+    for (;;) {
+        unsigned sig = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            VkResult sr = vk.vkGetFenceStatus(V.dev, f[i]);
+            if (sr == VK_SUCCESS) sig++;
+            else if (sr == VK_ERROR_DEVICE_LOST) return sr;
+        }
+        if (all ? sig == n : sig > 0) return VK_SUCCESS;
+        if (ns != UINT64_MAX && now_ns() - start >= ns) return VK_TIMEOUT;
+        usleep(200);
+    }
 }
 VK(vkCreateSemaphore, VkResult, VkDevice d, const VkSemaphoreCreateInfo *ci, const VkAllocationCallbacks *a, VkSemaphore *out) {
     (void)d; (void)a; VkSemaphoreCreateInfo c = *ci; c.pNext = NULL; return vk.vkCreateSemaphore(V.dev, &c, NULL, out);
@@ -506,6 +601,10 @@ static VkSwapchainKHR g_swap;
 static VkImage g_img[8];
 static uint32_t g_nimg, g_w, g_h, g_last_idx;
 static VkFormat g_fmt;
+static int dv_is_swap_image(VkImage img) {
+    for (uint32_t i = 0; i < g_nimg; i++) if (g_img[i] == img) return 1;
+    return 0;
+}
 // Hagi never reaches its own vkQueuePresentKHR hook in this bring-up: it blocks on the next real acquire instead. Drive
 // the shared swapchain from the host at the display rate with the last image the game drew into.
 static void dv_sync_swap(void) {
@@ -531,6 +630,7 @@ static void *dv_present_thread(void *arg) {
         VkResult pr = vk.vkQueuePresentKHR(V.q, &pi);
         pthread_mutex_unlock(&V.qmu);
         static int n; if ((n++ % 100) == 0) VLOG("host present idx %u -> %d", idx, pr);
+        if (pr == VK_SUCCESS) dm_guest_frame_tick();   // the guest's frame pacing waits for this after a present
         if (pr != VK_SUCCESS) dv_sync_swap();
     }
     return NULL;
