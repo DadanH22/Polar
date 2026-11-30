@@ -1246,10 +1246,10 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         event_t *e = calloc(1, sizeof *e); e->refs = 2;
         pthread_mutex_lock(&G); uint32_t hw = h_new(O_EVENT_W, e), hr = h_new(O_EVENT_R, e); pthread_mutex_unlock(&G);
         if (getenv("DM_WAIT_TRACE") && hw >= 0x1008 && hw <= 0x1010) {
-            uint64_t words[24]; uint64_t sp = regs[31];
+            uint64_t words[24]; uint64_t sp = regs[99] + 16;   // entry.S: the gate frame's +792 holds the gate block's sp; the guest's stack follows at +16
             if (!plat_mem_read(sp, words, sizeof words)) {
                 for (int i = 0; i < 24; i++) { const module_t *m = module_of((void *)(uintptr_t)words[i]);
-                    if (m && !strcmp(m->name, "main") && words[i] > (uint64_t)m->base)
+                    if (m && !strcmp(m->name, "main") && words[i] > (uint64_t)m->base && words[i] - (uint64_t)m->base < m->text_end)
                         LOG("[wait] CreateEvent %#x caller frame main+%#llx", hw, (unsigned long long)(words[i] - (uint64_t)m->base)); }
             }
         }
