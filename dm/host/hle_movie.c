@@ -1099,3 +1099,44 @@ HLE_FORCE("_ZN5movie7Decoder24ReleaseOutputBufferIndexEi", "movie decoder: relea
     return 0;
 }
 HLE_FORCE("_ZN5movie7Decoder12GetLastErrorEv", "movie decoder: last error (none)", int, h_movie_LastErr, void **self) { (void)self; return 0; }
+
+// ---------- movie::Extractor (demuxer) ----------
+// nnSdk 17.5.8 (NintendoSDK_movie) calls nn::movie::Extractor::Extractor(ContainerType, CacheSize) then a virtual
+// method at vtable slot 2 ([vtable + 0x10]) with (this, const char *source) returning a movie::Status (non-zero = error).
+// The host loads no NintendoSDK_movie module here and has no Extractor implementation, and a host cannot rely on the real
+// _ZTVN5movie9ExtractorE vtable; a game that runs this constructor then calls the slot would read an uninitialized vtable
+// and SIGSEGV (Ys X: Nordics main+0x9333c0/0x9333d0 on app0:/movie/mp4/logo.mp4).
+//
+// This stand-in gives a VALID guest-callable vtable and makes every virtual return a clean error status, so the game
+// gracefully SKIPS the movie (on a non-zero slot-2 result the caller logs movie::StatusToString and returns, e.g.
+// main+0x9333d8 -> main+0x9333fc) instead of crashing on garbage. It does NOT demux; full MP4 Extractor is out of scope.
+// (movie::Decoder video output, once an Extractor fed it packets, is already taken over above.)
+#define MOVIE_STATUS_ERROR_UNSUPPORTED 0x1000   // movie::Status_ErrorUnsupported-style failure; any non-zero => skip. (Matches the disabled Extractor SetDataSource 0x1000.)
+static int h_movie_ext_err(void) { return MOVIE_STATUS_ERROR_UNSUPPORTED; }   // every virtual: clean error, no uninitialized state
+// A vtable of N slots, all h_movie_ext_err. slot 0/1 = destructors-ish (never crash reading it), slot 2 = the (this, source)->Status call at [vtable+0x10].
+#define MOVIE_EXT_VT_SLOTS 32
+static void *g_movie_ext_vt[MOVIE_EXT_VT_SLOTS];
+static void movie_ext_vt_init(void) { for (int i = 0; i < MOVIE_EXT_VT_SLOTS; i++) g_movie_ext_vt[i] = (void *)h_movie_ext_err; }
+// movie::Extractor::Extractor(movie::ContainerType, movie::CacheSize). ContainerType in w1, CacheSize in w2 (ignored). Sets a valid self[0]=vtable, self[1]=state.
+HLE_FORCE("_ZN5movie9ExtractorC1ENS_13ContainerTypeENS_9CacheSizeE", "movie::Extractor (demuxer): stand-in with a valid vtable returning movie::Status error (graceful movie skip); no NintendoSDK_movie module loaded, no demux",
+          void, h_movie_Extractor, void **self, int container_type, int cache_size) {
+    (void)container_type; (void)cache_size;
+    static int vt_init; if (!vt_init) { movie_ext_vt_init(); vt_init = 1; }
+    if (self) { self[0] = (void *)g_movie_ext_vt; self[1] = NULL; }
+}
+// base-object constructor (no virtual bases; same as C1). If referenced, wire it to the same stand-in.
+HLE_FORCE("_ZN5movie9ExtractorC2ENS_13ContainerTypeENS_9CacheSizeE", "movie::Extractor base-object constructor: same stand-in vtable",
+          void, h_movie_Extractor_C2, void **self, int container_type, int cache_size) { h_movie_Extractor(self, container_type, cache_size); }
+// movie::SetCoreMask(unsigned long): process-wide core mask for the movie library; no-op (host has no nvdrv/movie threads to mask).
+HLE_FORCE("_ZN5movie11SetCoreMaskEm", "movie::SetCoreMask: no-op (no movie hardware threads)", void, h_movie_SetCoreMask, unsigned long mask) { (void)mask; }
+// movie::SetAllocator(alloc, free, realloc, void *user): no-op; the host uses its own allocator. Signature per Itanium mangling.
+HLE_FORCE("_ZN5movie12SetAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_", "movie::SetAllocator: no-op (host allocator used)",
+          void, h_movie_SetAllocator, void *(*alloc)(unsigned long, unsigned long, void *), void (*free_fn)(void *, void *), void *(*realloc_fn)(void *, unsigned long, void *), void *user) {
+    (void)alloc; (void)free_fn; (void)realloc_fn; (void)user;
+}
+// movie::StatusToString(movie::Status): name for logging; called by the game when a movie call returns error. No movie status strings are provided; return a stable generic string.
+HLE_FORCE("_ZN5movie14StatusToStringENS_6StatusE", "movie::StatusToString: stable generic name", const char *, h_movie_StatusToString, int status) {
+    (void)status; return status == 0 ? "Status_Ok" : "Status_ErrorUnsupported";
+}
+// movie::GetThreadPriority(): thread priority for the movie library; 0.
+HLE_FORCE("_ZN5movie17GetThreadPriorityEv", "movie::GetThreadPriority: 0", int, h_movie_GetThreadPriority, void) { return 0; }

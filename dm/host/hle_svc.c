@@ -459,18 +459,11 @@ static void guest_caller(const uint64_t *r, char *buf, size_t n, uint64_t *via) 
 static void region_ask(uint64_t *r, int param) {
     (void)param;
     t_rgn_size = r[2]; guest_caller(r, t_rgn_who, sizeof t_rgn_who, &t_rgn_via);
-    // TEMPORARY diagnostic: log VammManager::AllocateAddressRegion(this, out, size) args + caller. A matching [REGION-GOT] below means success; its absence before the next ask/[00001803] means this request failed. Remove before merge.
-    mem_init();
-    LOG("[REGION-ASK] size=%#llx (%.3f GB) this=%#llx out=%#llx caller=%s via=%#llx alias=%#llx+%#llx usable_alias_after_node=%.3f GB",
-        (unsigned long long)t_rgn_size, t_rgn_size / 1073741824.0, (unsigned long long)r[0], (unsigned long long)r[1], t_rgn_who,
-        (unsigned long long)t_rgn_via, (unsigned long long)(uintptr_t)g_alias, (unsigned long long)g_alias_cap, (g_alias_cap - 0x3e00000 - 0x10000000) / 1073741824.0);
 }
 static void region_got(uint64_t *r, int param) {
     mem_init();
     uint64_t a = param >= 0 && param < 31 ? r[param] : 0, ab = (uint64_t)(uintptr_t)g_alias;
-    // TEMPORARY diagnostic: a stored out-pointer address = success. Remove before merge.
-    if (a < ab || a - ab >= g_alias_cap) { LOG("[REGION-GOT] !! address %#llx OUTSIDE alias %#llx+%#llx for requested size=%#llx caller=%s", (unsigned long long)a, (unsigned long long)ab, (unsigned long long)g_alias_cap, (unsigned long long)t_rgn_size, t_rgn_who); return; }
-    LOG("[REGION-GOT] addr=%#llx alias+%#llx requested size=%#llx (%.3f GB) caller=%s", (unsigned long long)a, (unsigned long long)(a - ab), (unsigned long long)t_rgn_size, t_rgn_size / 1073741824.0, t_rgn_who);
+    if (a < ab || a - ab >= g_alias_cap) return;
     pthread_mutex_lock(&g_rgn_lock);
     if (g_nrgn == g_rgn_cap) {
         region_t *t = realloc(g_rgn, sizeof *t * (size_t)(g_rgn_cap ? 2 * g_rgn_cap : 256));
@@ -583,52 +576,7 @@ static void *regions_thread(void *arg) {
 
 int svc_thread(int num, uint64_t *regs);   // hle_thread.c: thread and synchronization kind
 
-// ===================== TEMPORARY SVC TRACE (diagnostic; remove before merge) =====================
-// Print, for the first 60 SVCs, the SVC number, input args, return Result, and output values.
-// Always on in this diagnostic build; set DM_SVC_TRACE=0 to silence.
-#define SVC_TRACE_MAX 60
-static _Atomic int g_svc_trace_n;
-static int svc_trace_on(void) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("DM_SVC_TRACE"); on = !(e && !strcmp(e, "0")); }
-    return on;
-}
-uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr);
 uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
-    if (!svc_trace_on()) return svc_dispatch_inner(num, regs, orig_addr);
-    int slot = atomic_fetch_add(&g_svc_trace_n, 1);
-    int trace = slot < SVC_TRACE_MAX;
-    uint64_t in0 = regs[0], in1 = regs[1], in2 = regs[2], in3 = regs[3], in4 = regs[4], in5 = regs[5];
-    uint64_t ret = svc_dispatch_inner(num, regs, orig_addr);
-    if (!trace) return ret;
-    uint64_t res = regs[0], x1 = regs[1];
-    LOG("[SVCTRACE %02d] svc=0x%02x in={x0=%#llx x1=%#llx x2=%#llx x3=%#llx x4=%#llx x5=%#llx} -> result=%#llx x1=%#llx",
-        slot, num, (unsigned long long)in0, (unsigned long long)in1, (unsigned long long)in2, (unsigned long long)in3,
-        (unsigned long long)in4, (unsigned long long)in5, (unsigned long long)res, (unsigned long long)x1);
-    // extra output detail for the memory SVCs the diagnostic cares about
-    if (num == 0x29) {  // svcGetInfo(out*, id, handle, subid)
-        LOG("[SVCTRACE %02d]   svcGetInfo id=%llu (handle=%#llx subid=%llu) out=%#llx result=%#llx",
-            slot, (unsigned long long)in1, (unsigned long long)in2, (unsigned long long)in3,
-            (unsigned long long)x1, (unsigned long long)res);
-    } else if (num == 0x06) {  // svcQueryMemory(MemoryInfo* out, PageInfo* pout, addr)
-        uint64_t mi[5] = {0,0,0,0,0};
-        if (in0 && !plat_mem_read(in0, mi, sizeof mi)) {
-            LOG("[SVCTRACE %02d]   svcQueryMemory addr=%#llx -> base=%#llx size=%#llx state=%u attr=%u perm=%u pg=%llu result=%#llx",
-                slot, (unsigned long long)in2, (unsigned long long)mi[0], (unsigned long long)mi[1],
-                (unsigned)mi[2], (unsigned)(mi[2] >> 32), (unsigned)mi[3], (unsigned long long)x1, (unsigned long long)res);
-        }
-    } else if (num == 0x01) {  // svcSetHeapSize(out*, size)
-        LOG("[SVCTRACE %02d]   svcSetHeapSize size=%#llx -> result=%#llx heap=%#llx",
-            slot, (unsigned long long)in1, (unsigned long long)res, (unsigned long long)x1);
-    } else if (num == 0x2C || num == 0x2D) {  // svcMapPhysicalMemory / svcUnmapPhysicalMemory(addr, size)
-        LOG("[SVCTRACE %02d]   svc%sPhysicalMemory addr=%#llx size=%#llx -> result=%#llx",
-            slot, num == 0x2C ? "Map" : "Unmap", (unsigned long long)in0, (unsigned long long)in1, (unsigned long long)res);
-    }
-    return ret;
-}
-// ===================== END TEMPORARY SVC TRACE =====================
-
-uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr) {
     { void hlecount_svc(int); hlecount_svc(num); }   // DM_HLECOUNT: svc counts by number
     mem_init();
     if (svc_thread(num, regs)) return regs[0];
