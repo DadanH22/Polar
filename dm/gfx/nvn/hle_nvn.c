@@ -1684,6 +1684,11 @@ NVN(nvnCommandBufferDispatchComputeIndirect, void, NVNcommandBuffer *c, NVNbuffe
     *REC(c, OP_DISPATCH, p_dispatch) = (p_dispatch){0, 0, 0, (uint64_t)__builtin_return_address(0), ind};
 }
 NVN(nvnCommandBufferBarrier, void, NVNcommandBuffer *c, int bits) { *(int32_t *)rec(c, OP_BARRIER, 8) = bits; }
+// nvnCommandBufferResolveDepthBuffer: the game calls it per frame to resolve a depth buffer before sampling it.
+// Vulkan depth layout transitions are already emitted by the draw/dispatch barriers (vka_draw.c, vka_tex.c), so the
+// resolve is a no-op here: nothing to implement, just stop the [RED] unimplemented spam. (x1/x2 are the texture + mode
+// args the game passes; Vulkan handles the actual read/write ordering.)
+NVN_NOPROTO(nvnCommandBufferResolveDepthBuffer, void, NVNcommandBuffer *c, uint64_t x1, uint64_t x2) { (void)c; (void)x1; (void)x2; }
 NVN(nvnCommandBufferSetTexturePool, void, NVNcommandBuffer *c, const NVNtexturePool *p) { REC(c, OP_SET_TEX_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->tex_base = dpool_base(&g_tpt, p); }
 NVN(nvnCommandBufferSetSamplerPool, void, NVNcommandBuffer *c, const NVNsamplerPool *p) { REC(c, OP_SET_SAMP_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->samp_base = dpool_base(&g_spt, p); }
 
