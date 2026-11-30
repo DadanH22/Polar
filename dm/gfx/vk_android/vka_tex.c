@@ -228,6 +228,7 @@ void vka_tex_alias_stats(char *b, size_t n) {
              by[0][0] / 1e6, cnt[0], by[0][1] / 1e6, by[1][0] / 1e6, cnt[1], by[1][1] / 1e6, by[2][0] / 1e6, cnt[2], by[2][1] / 1e6, gw / 1e6);
 }
 static _Atomic uint32_t g_tgen, g_treg_gen, g_sreg_gen, *g_tver, *g_sver;   // the recording thread's view memo: see unref_locked
+static int g_tver_cap, g_tisbuf_cap;   // capacities of the lazily-grown g_tver / g_tisbuf arrays (grown in treg)
 uint64_t vka_tex_tabpool_gen(void) {
     return (uint64_t)atomic_load_explicit(&g_tgen, memory_order_acquire) << 32 | atomic_load_explicit(&g_treg_gen, memory_order_acquire);
 }
@@ -1359,8 +1360,7 @@ static int *g_tdirty, g_ntd, g_tdcap; static uint8_t *g_tdflag;
 typedef struct { tex_t t; view_t v; uint8_t has_v, img; uint64_t pgen; } treg_ent;   // pgen: the texture's pool's Initialize serial at registration (nvn_pool_live)
 static treg_ent *g_treg_chunks[TREG_CHUNKS];   // chunk[id >> TREG_CHUNK_BITS], NULL until first registration in that chunk
 static int g_ntreg;   // dense watermark: max host texture ID ever registered + 1
-static _Atomic uint32_t *g_tver; static int g_tver_cap;   // per-ID view generation (flat, grown lazily to TREG_ID_LIMIT)
-static _Atomic uint8_t *g_tisbuf; static int g_tisbuf_cap; // per-ID: registered as a buffer texture (flat, grown lazily to TREG_ID_LIMIT)
+static _Atomic uint32_t *g_tver; static _Atomic uint8_t *g_tisbuf;   // per-ID view generation / buffer flag (flat, grown lazily to TREG_ID_LIMIT; capacities g_tver_cap / g_tisbuf_cap)
 static inline treg_ent *treg_ptr(int id) {   // NULL = not registered / out of range (caller holds g_tmu or is read-only under the lock)
     if (id <= 0 || id >= (int)TREG_ID_LIMIT) return NULL;
     treg_ent *ch = g_treg_chunks[id >> TREG_CHUNK_BITS];
@@ -3768,7 +3768,7 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     VkImageView vw; t_view_strict = ovr != VK_FORMAT_UNDEFINED || (storage && vf.vk != im->f.vk); vw = view_of(&e, im, vt, storage, ovr); t_view_strict = 0;
     // The pool table's slot: the texture's own view ("What each slot of the pool tables holds"), written only when it changes
     VkImageView sv = VK_NULL_HANDLE; int bind_view = VKA_ENV("DM_VK_POOL_SLOT_BIND", 0) != 0;
-    if (g_set && vw && !force && !aliased && id > 0 && id < (int)(e0.img ? g_nimg_slots : g_ntex_slots)) sv = bind_view ? vw : treg_dead(id, e0) ? VK_NULL_HANDLE : view_of(e0, im, -1, 0, VK_FORMAT_UNDEFINED);
+    if (g_set && vw && !force && !aliased && id > 0 && id < (int)(e0.img ? g_nimg_slots : g_ntex_slots)) sv = bind_view ? vw : treg_dead(id, &e0) ? VK_NULL_HANDLE : view_of(&e0, im, -1, 0, VK_FORMAT_UNDEFINED);
     pthread_mutex_lock(&g_tmu);
     int put = sv && slot_put_locked(e0.img ? 2 : 0, id, sv, im->serial, 1);
     if (put && !e0.img && g_pfb_st && sv != g_null_view) g_pfb_st[id] &= (uint8_t)~PFB_NULL;
