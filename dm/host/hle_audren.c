@@ -619,7 +619,7 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
     // The full-queue wait is separate: removing the 15 ms one makes every update render a catch-up frame (60,000 in a run), which advances the renderer's clock without playing any of it. DM_AUDREN_CQ_WAIT=<ms>, 0 to skip, keeps the two independent so a game whose presenter waits here can be paced without that storm.
     static int cq_wait_ms = -1; if (cq_wait_ms < 0) { const char *e = getenv("DM_AUDREN_CQ_WAIT"); cq_wait_ms = e ? atoi(e) : 50; }
     // DM_AUDREN_NOBLOCK=1 replaces the 15 ms wait with a rate limit: an update that comes less than one render period after the last catch-up renders nothing and returns at once. Without the limit, a game that calls Update from its frame path is held 15 ms every stall, but removing the wait alone makes every update render a catch-up frame (60,000 in a run, all output discarded, slow-motion and silent cutscene). Here the game thread never blocks and catch-ups stay at the renderer's 200 frames/s.
-    static int noblock = -1; if (noblock < 0) { const char *e = getenv("DM_AUDREN_NOBLOCK"); noblock = e && atoi(e); }
+    static int noblock = -1; if (noblock < 0) { const char *e = getenv("DM_AUDREN_NOBLOCK"); noblock = e ? atoi(e) : DM_GAME_AUDREN_NOBLOCK; }
     if (noblock && a->updated && r == a->last_r) {
         uint64_t t = now_ns();
         if (t - a->last_cut_ns < 5000000) r = atomic_load(&a->renders) + 1;   // pretend the renderer advanced: skip both the wait and the catch-up below

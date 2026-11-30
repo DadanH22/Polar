@@ -30,6 +30,10 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
+# ---- Host pacing ----
+# AudioRenderSystem::Update runs on the game's frame path during cutscenes: its waits held the presenter at 20 fps. A 5 ms rate limit on catch-up renders keeps both the frame rate and the cutscene's sound (audio.md).
+audren_noblock	on
+
 # ---- Shader split (shader_split.py) ----
 # source groups: a path containing the first part goes to the second group (first match wins; shaders embedded in main always go to main, no match goes to other)
 shader_groups	/shaders/=shaders

@@ -195,6 +195,8 @@ def _profile_data(g):
     if rss not in ('on', 'off'): sys.exit(f'{g.id}: ram_saver_soft must be on or off: {rss}')
     evw = g.get('event_wait', 'on')   # Android: GPU event and sync waits across NVN queues honoured by the Vulkan replay (vka_worker.c qs_on; DM_VK_EVENT_WAIT overrides): on / off
     if evw not in ('on', 'off'): sys.exit(f'{g.id}: event_wait must be on or off: {evw}')
+    arn = g.get('audren_noblock', 'off')   # hle_audren.c: replace the AudioRenderer update's pacing waits with a rate limit on catch-up renders, for a game that calls Update from its frame path (Alan Wake Remastered's cutscenes): on / off
+    if arn not in ('on', 'off'): sys.exit(f'{g.id}: audren_noblock must be on or off: {arn}')
     oqs = g.get('occlusion_split_pass', 'off')
     if oqs not in ('on', 'off'): sys.exit(f'{g.id}: occlusion_split_pass must be on or off: {oqs}')
     av1 = g.get('av1_decoder', 'hardware')   # Android: AV1 movies on the phone's hardware decoder (MediaCodec, the default) or dav1d frame-parallel (hle_movie_av1.c mav1_send)
@@ -448,6 +450,7 @@ def _profile_data(g):
          f'#define DM_GAME_RAM_SAVER_SOFT {int(rss == "on")}',
          f'#define DM_GAME_OCCLUSION_SPLIT_PASS {int(oqs == "on")}',
          f'#define DM_GAME_EVENT_WAIT {int(evw == "on")}',
+         f'#define DM_GAME_AUDREN_NOBLOCK {int(arn == "on")}',
          f'#define DM_GAME_GPU_TS_SEGMENT {int(gts == "segment")}',
          f'#define DM_GAME_DRAW_BARRIERS_GAME {int(dbr == "game")}',
          f'#define DM_GAME_VCONV_RANGE {int(vcr == "on")}',
@@ -475,7 +478,7 @@ def _profile_data(g):
         'pi': pi, 'ft': ft, 'fl': fl, 'fh': fh, 'utp': utp, 'ufc': ufc, 'ps': ps, 'p4': p4,
         'et': et, 'cp': cp, 'aba': aba, 'sf': sf, 'aw': aw, 'pl': pl, 'sko': sko, 'skl': skl,
         'rcd': rcd, 'tfu': tfu, 'tdu': tdu, 'tds': tds, 'tsf': tsf, 'rss': rss, 'oqs': oqs,
-        'evw': evw, 'av1': av1, 'lpp': lpp, 'lic': lic, 'lap': lap, 'vcr': vcr, 'mml': mml,
+        'evw': evw, 'arn': arn, 'av1': av1, 'lpp': lpp, 'lic': lic, 'lap': lap, 'vcr': vcr, 'mml': mml,
         'gts': gts, 'rsub': rsub, 'dbr': dbr, 'om': om, 'langs': langs, 'pm': pm,
         'wfn': wfn, 'shp': shp, 'sol': sol, 'vegetation': vegetation, 'mpc': mpc,
         'fst': fst, 'fhd': fhd, 'drs': drs, 'rcf': rcf, 'rq': rq, 'rtp': rtp, 'rlv': rlv,
@@ -527,7 +530,7 @@ def bundle(games, out_dir):
         '    const char *languages;',
         '    int tex_flush_upload;',
         '    uint64_t shader_key_skip_off, shader_key_skip_len;',
-        '    int render_cond, tex_dirty_upload, tex_dyn_slots, tex_soft, ram_saver_soft, occlusion_split_pass, event_wait;',
+        '    int render_cond, tex_dirty_upload, tex_dyn_slots, tex_soft, ram_saver_soft, occlusion_split_pass, event_wait, audren_noblock;',
         '    int gpu_ts_segment, draw_barriers_game, vconv_range, av1_dav1d;',
         '    int low_ram_place_part_mb, low_ram_img_cache_max_mb, low_ram_app_pool_mb;',
         '    const char *romfs_subst;',
@@ -592,6 +595,7 @@ def bundle(games, out_dir):
         '#define DM_GAME_RAM_SAVER_SOFT (g_dm_profile->ram_saver_soft)',
         '#define DM_GAME_OCCLUSION_SPLIT_PASS (g_dm_profile->occlusion_split_pass)',
         '#define DM_GAME_EVENT_WAIT (g_dm_profile->event_wait)',
+        '#define DM_GAME_AUDREN_NOBLOCK (g_dm_profile->audren_noblock)',
         '#define DM_GAME_GPU_TS_SEGMENT (g_dm_profile->gpu_ts_segment)',
         '#define DM_GAME_DRAW_BARRIERS_GAME (g_dm_profile->draw_barriers_game)',
         '#define DM_GAME_VCONV_RANGE (g_dm_profile->vconv_range)',
@@ -678,7 +682,7 @@ def bundle(games, out_dir):
             f'        {int(d["ps"] == "on")}, {int(d["p4"] == "on")}, {int(d["et"] == "on")}, {sf_val},',
             f'        {("simple", "full", "touch").index(d["pl"])}, {int(d["om"] == "console")}, {int(d["pm"] == "boost")},',
             f'        {q(" ".join(d["langs"]))}, {int(d["tfu"] == "on")}, {d["sko"]:#x}, {d["skl"]:#x},',
-            f'        {int(d["rcd"] == "on")}, {int(d["tdu"] == "on")}, {int(d["tds"] == "on")}, {int(d["tsf"] == "on")}, {int(d["rss"] == "on")}, {int(d["oqs"] == "on")}, {int(d["evw"] == "on")},',
+            f'        {int(d["rcd"] == "on")}, {int(d["tdu"] == "on")}, {int(d["tds"] == "on")}, {int(d["tsf"] == "on")}, {int(d["rss"] == "on")}, {int(d["oqs"] == "on")}, {int(d["evw"] == "on")}, {int(d["arn"] == "on")},',
             f'        {int(d["gts"] == "segment")}, {int(d["dbr"] == "game")}, {int(d["vcr"] == "on")}, {int(d["av1"] == "dav1d")},',
             f'        {int(d["lpp"])}, {int(d["lic"])}, {int(d["lap"])}, {q(d["rsub"])},',
             f'        wfn_{gid}, {len(d["wfn"])}, shp_{gid}, {len(d["shp"])}, sol_{gid}, {len(d["sol"])},',
