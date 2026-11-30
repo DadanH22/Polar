@@ -106,6 +106,10 @@ static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 static struct { int type; void *obj; } g_h[MAX_H];
 static pthread_key_t g_keythr;
 uint64_t dm_guest_lr(void) { thr_t *t = pthread_getspecific(g_keythr); return t ? t->last_lr : 0; }
+uint64_t dm_guest_sp(void) {   // guest SP saved in the last SVC gate frame, for bring-up diagnostics
+    thr_t *t = pthread_getspecific(g_keythr); if (!t || !t->svc_regs) return 0;
+    uint64_t *r = atomic_load(&t->svc_regs); return r ? r[99] + 16 : 0;
+}
 static uint64_t g_next_id = 0x51;
 static uint64_t g_last_exit_id;   // stored, never printed in thread_exit: that may run on a tiny guest stack
 static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
