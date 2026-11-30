@@ -577,6 +577,17 @@ static void *regions_thread(void *arg) {
 int svc_thread(int num, uint64_t *regs);   // hle_thread.c: thread and synchronization kind
 
 uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
+    if (getenv("DM_WAIT_TRACE")) {
+        static unsigned long long n;
+        LOG("[svc] svc=%#x at %#llx", num, (unsigned long long)orig_addr);
+        if ((n++ % 500000) == 0 && regs && regs[99]) {
+            uint64_t words[24];
+            if (!plat_mem_read(regs[99] + 16, words, sizeof words))
+                for (int i = 0; i < 24; i++) { module_t *m = module_of((void *)(uintptr_t)words[i]);
+                    if (m && words[i] > (uint64_t)m->base && words[i] - (uint64_t)m->base < m->text_end)
+                        LOG("[svc] frame %s+%#llx", m->name, (unsigned long long)(words[i] - (uint64_t)m->base)); }
+        }
+    }
     { void hlecount_svc(int); hlecount_svc(num); }   // DM_HLECOUNT: svc counts by number
     mem_init();
     if (svc_thread(num, regs)) return regs[0];
