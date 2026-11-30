@@ -1878,6 +1878,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** pending phone retest.
 - **Found on:** [No Man's Sky](../../dm/games/0100853015E86000/README.md#found-on-this-game) (Adreno 650, Turnip v27, 2026-11-26).
 
+### The BGR 16-bit packed formats (`NVN_FORMAT_BGR5A1` `0x97`) have no Vulkan format on the replay (Android)
+
+- **Symptom:** (Android) the game reaches its frame loop at a steady 30 fps but some surfaces, notably the ground and terrain, are simply missing. The log has one `[RED] vk: NVN format 0x97 has no Vulkan format on this device (VkFormat 0)`, followed by `[RED] vk: shader … binding …: texture ID … has no view of shape 0x1: it reads as unbound (… format 0x97 2432x2432x1 …; image refused 0x0x0 layers 0 usage 0)` for the same textures.
+- **Cause:** `fmt_ent_of` in `vka_tex.c` mapped the RGB 16-bit family (`0x39`–`0x3C`) and `NVN_FORMAT_BGR565` (`0x95`), but not the rest of the BGR family (`0x96` `BGR5`, `0x97` `BGR5A1`, `0x98` `A1BGR5`). Those textures had no `VkFormat`, so no image or view was made and every draw sampling them read the null view. The second red line is the consequence, not a separate bug: its `image refused 0x0x0 … usage 0` is the image that was never created.
+- **Fix:** general, in `dm/gfx/vk_android/vka_tex.c` (`fmt_ent_of`): map `0x96` / `0x97` to `VK_FORMAT_A1R5G5B5_UNORM_PACK16` (blue in the low bits, as in the guest's BGR order, alpha at bit 15 for `BGR5A1`) and `0x98` to `VK_FORMAT_R5G5B5A1_UNORM_PACK16` (alpha at bit 0). This is a mapping change only: no shader, chain or profile input changes, and no re-packing of the game's shaders is needed.
+- **Check:** pending phone retest; the log this was found in ended before any of the missing surfaces could be compared.
+- **Found on:** [Alan Wake Remastered](../../dm/games/0100623017A58000/README.md#found-on-this-game) (Adreno 650, Turnip v27, 2026-11-30).
+
 ### Identity float blending and integer buffer-image float views on the Vulkan replay (Android)
 
 - **Symptom:** (Android) the title screen shows a bright NaN-corrupted blob and a black vignette ring (`010042D00D900000`), and in-game popups/UI show rainbow static.

@@ -1,6 +1,6 @@
 # Alan Wake Remastered (`0100623017A58000`)
 
-Base game 1.0.1 (the NACP display version; NCM version 65536), SDK 13.3.0, NVN, Remedy's engine (RFX shader archives and `.rmdp` data packages) with Havok and FMOD. The dump is one base package, no updates and no add-ons: three code modules (`main`, `rtld`, `sdk`) and a RomFS of 405 files, 15.52 GB — `.rmdp` packages with the game data and videos, 75 compiled `.shaderbin` files, Wwise-style sound banks and XML configuration. The profile and the shader tables were made from the user's own `.nup`, read in place; **bring-up is still open** — no Mac, iPhone or Android run has been made.
+Base game 1.0.1 (the NACP display version; NCM version 65536), SDK 13.3.0, NVN, Remedy's engine (RFX shader archives and `.rmdp` data packages) with Havok and FMOD. The dump is one base package, no updates and no add-ons: three code modules (`main`, `rtld`, `sdk`) and a RomFS of 405 files, 15.52 GB — `.rmdp` packages with the game data and videos, 75 compiled `.shaderbin` files, Wwise-style sound banks and XML configuration. The profile and the shader tables were made from the user's own `.nup`, read in place. The first Android run (2026-11-30, Turnip v27 on a realme RMX3371) reached the frame loop at about 30 fps; some surfaces, notably the ground and terrain, were missing ([below](#found-on-this-game)). No Mac or iPhone run has been made.
 
 ## What it needs
 
@@ -28,7 +28,8 @@ Nothing was extracted from the `.nup`: `dm/tools/nup.py` listed its packages, `n
 ## Found on this game
 
 - **Remedy RFX shader archives**: first game with this container; the reader in `shader_split.py` is general ([shaders.md](../../../docs/reference/shaders.md#remedy-rfx-shader-archives)).
+- **Missing ground / terrain, `NVN_FORMAT_BGR5A1` (`0x97`) with no Vulkan format**: the first phone run reached 30 fps (19.8 median, 8,340 frames) on a realme RMX3371 / Adreno 650 with Turnip v27, but the 2,432² terrain textures had no image or view. `vka_tex.c` now maps the BGR 16-bit family to their Vulkan equivalents ([rendering.md](../../../docs/reference/rendering.md#the-bgr-16-bit-packed-formats-nvn_format_bgr5a1-0x97-have-no-vulkan-format-on-the-replay-android)); a retest is open.
 
 ## Status
 
-Profile, shader tables and docs are in place; the new reader's unit tests and the Python doc tests pass. There is no `readiness.tsv` and no `nxGames` row yet: nothing has been tested on a phone, and the game is not claimed as supported on Android. A Vulkan shader library, an APK, bring-up on the Mac and a phone run on the system driver and a Turnip driver are still open, as in [03-bringup](../../../docs/agents/03-bringup.md) and [06-dev-loop](../../../docs/agents/06-dev-loop.md#checking-a-change-for-android).
+Profile, shader tables and docs are in place; the RFX reader's unit tests and the Python doc tests pass. An APK from this branch ran on a phone with Turnip v27 (log `0100623017A58000-20261130-172837.log`, commit `81a3afa`): 8,340 frames, 19.8 / 30 / 32.7 fps (min / median / max), no crash, the log was stopped by the user. The missing terrain was traced to an unmapped BGR 16-bit texture format and a general fix is in `vka_tex.c`, pending a phone retest. There is still no `readiness.tsv` and no `nxGames` row. Bring-up on the Mac, a run on the system driver, and a retest on Turnip after the format fix are still open, as in [03-bringup](../../../docs/agents/03-bringup.md) and [06-dev-loop](../../../docs/agents/06-dev-loop.md#checking-a-change-for-android).
