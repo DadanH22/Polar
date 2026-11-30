@@ -174,6 +174,10 @@ def load_patches():
 PATCHES, PATCH_WHERE = load_patches()
 BUILD_ID = MOD.build_id[:0x10].hex()
 cuts = list(PATCHES['CUTS'].get(BUILD_ID, []))
+if os.environ.get('DM_NO_SC_PATCH'):   # test a real virtual swapchain instead of the Galaxy assert cut; no profile file changes
+    before = len(cuts)
+    cuts = [c for c in cuts if 'swapchain assert' not in (c[3] if len(c) > 3 else '')]
+    if len(cuts) != before: print(f'{NAME}: DM_NO_SC_PATCH: {before - len(cuts)} swapchain assert cut(s) skipped')
 VARIANT = os.environ.get('DM_PATCH_VARIANT', '')
 if VARIANT:   # a game variant's cuts on top of the build's own (VARIANT_CUTS); a build without that variant is rewritten as it is
     vc = PATCHES['VARIANT_CUTS'].get((VARIANT, BUILD_ID))

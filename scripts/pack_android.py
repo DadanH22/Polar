@@ -471,10 +471,13 @@ def rewrite(py, srcs, out, jobs, g, in_process=False):
     rewritten into a staging folder and swapped in when it is complete (swap_in), so a run stopped part way never leaves new code with old tables.
     in_process: each in this process (run_in_process) with one worker, one module after the other"""
     env = child_env(DM_GAME=g.id, DM_REWRITE_J=str(max(1, (os.cpu_count() or 4) // max(1, len(srcs)))))
+    no_sc = bool(os.environ.get('DM_NO_SC_PATCH'))   # an experimental rewrite without the Galaxy assert cut must invalidate the cache
     todo = {}
     for m, src in srcs.items():
-        keys = rewrite_keys(src, g, out); key = keys[0]; kf = out / f'{m}.android.key'
-        if (out / f'{m}.patched.bin').is_file() and kf.is_file() and (have := kf.read_text().strip()) in keys:   # the current rewriter's key, an equivalent one's (EQUIV), an earlier formula's
+        keys = rewrite_keys(src, g, out); kf = out / f'{m}.android.key'
+        if no_sc: keys = [k + '|no-sc-patch' for k in keys]   # the cached (unmarked) key must not match, or the old cut binary is kept
+        key = keys[0]
+        if not no_sc and (out / f'{m}.patched.bin').is_file() and kf.is_file() and (have := kf.read_text().strip()) in keys:   # the current rewriter's key, an equivalent one's (EQUIV), an earlier formula's
             if have != key: tmp = out / f'{m}.android.key.tmp'; write_lf(tmp, key + '\n'); os.replace(tmp, kf)   # the same rewrite: its key as rewrite_key's (upgrade_keys)
             print(f'  {m}: unchanged, kept'); continue
         todo[m] = (src, key)

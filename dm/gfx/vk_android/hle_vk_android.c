@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #define DVLOG(...) do { static _Atomic int once_; if (getenv("DM_VK_LOG") && !atomic_exchange(&once_, 1)) VLOG(__VA_ARGS__); } while (0)
+#define DVLOG_SOME(N, ...) do { static unsigned n_; unsigned k = ++n_; if (getenv("DM_VK_LOG") && k <= (N)) VLOG(__VA_ARGS__); } while (0)
 #define DVRED(...) VRED_ONCE(__VA_ARGS__)
 
 // A hook is off until DM_VK_DIRECT is set: the same binary builds for the NVN games, which must not see half a Vulkan driver.
@@ -36,6 +37,19 @@ static VkImageView dv_view_img[512]; static VkImage dv_view_image[512]; static V
 static VkImage dv_efb_img; static uint32_t dv_efb_w, dv_efb_h; static VkFormat dv_efb_fmt;
 static VkFramebuffer dv_efb_fb[16]; static int dv_nefb;
 static VkFramebuffer dv_swap_fb[64]; static int dv_nfb;
+void dm_vi_layer_crop(int c[4]);   // hle_vi.c: Apple passes this crop to mtl_present_ext (dm/gfx/vk/hle_vk.m:31,1523)
+
+// Virtual swapchain images: the guest sees images made at *its* extent/format, as in hle_vk.m:1469-1480. The
+// replay's real phone swapchain (g_img/g_swap below) stays with the host present thread.
+#define VMAX 8
+static VkImage g_vimg[VMAX]; static VkDeviceMemory g_vmem[VMAX]; static int g_nvimg;
+static uint32_t g_vw, g_vh; static VkFormat g_vfmt;
+static _Atomic int g_vpresent = -1;   // virtual image index the guest handed to vkQueuePresentKHR, or -1
+static VkImageLayout g_vlayout[VMAX]; // final layout the guest left each virtual image in
+static VkImageLayout g_efb_layout = VK_IMAGE_LAYOUT_UNDEFINED; // final layout of the EFB colour attachment, updated by its render pass; UNDEFINED until then
+static VkImageLayout dv_rp_final[128]; // attachment 0's finalLayout of a render pass, for the virtual-image blit
+static int dv_fb_vidx[64];            // virtual image index of a swap framebuffer's colour attachment
+
 static int dv_is_swap_view(VkImageView v) { for (int i = 0; i < dv_nview; i++) if (dv_swap_view[i] == v) return 1; return 0; }
 static int dv_is_swap_fb(VkFramebuffer f) { for (int i = 0; i < dv_nfb; i++) if (dv_swap_fb[i] == f) return 1; return 0; }
 static VkImage dv_img_of_view(VkImageView v) { for (int i = 0; i < dv_nviewall; i++) if (dv_view_img[i] == v) return dv_view_image[i]; return VK_NULL_HANDLE; }
@@ -191,6 +205,8 @@ VK(vkEnumerateDeviceExtensionProperties, VkResult, VkPhysicalDevice pd, const ch
 // ---------- Surface and swapchain ----------
 // The Switch surface (vkCreateViSurfaceNN) is a handle we own; the swapchain below is made over the launcher's ANativeWindow.
 #define VI_SURFACE ((VkSurfaceKHR)(uintptr_t)0x564b5346)
+// The console's surface extent, from the same helper hle_vk.m uses (dm/gfx/vk/hle_vk.m:357,366).
+static VkExtent2D dv_surf_ext(void) { return dm_opmode() ? (VkExtent2D){1920, 1080} : (VkExtent2D){1280, 720}; }
 VK(vkCreateViSurfaceNN, VkResult, VkInstance i, const VkViSurfaceCreateInfoNN *ci, const VkAllocationCallbacks *a, VkSurfaceKHR *out) {
     (void)i; (void)ci; (void)a; *out = VI_SURFACE; DVLOG("CreateViSurfaceNN"); return VK_SUCCESS;
 }
@@ -200,7 +216,7 @@ VK(vkGetPhysicalDeviceSurfaceSupportKHR, VkResult, VkPhysicalDevice pd, uint32_t
 }
 VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, VkResult, VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c) {
     (void)pd; (void)s;
-    DVLOG("GetSurfaceCapabilities -> INHERIT supported");
+    DVLOG("GetSurfaceCapabilities -> %ux%u, currentTransform IDENTITY, INHERIT supported", dv_surf_ext().width, dv_surf_ext().height);
     VkSurfaceCapabilitiesKHR real = {0};
     if (V.has_android_surface && vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR) {
         // No Android window surface here yet (the game's surface is the VI one); report the handheld frame size the
@@ -208,10 +224,11 @@ VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, VkResult, VkPhysicalDevice pd, VkS
     }
     memset(c, 0, sizeof *c);
     c->minImageCount = 2; c->maxImageCount = 4;
-    // Report the console frame size, not the phone window's portrait swapchain: Hagi asserts on the surface extent it
-    // asked for. The replay's own swapchain still presents the picture; the game only draws into its images.
-    c->currentExtent = (VkExtent2D){1920, 1080}; c->minImageExtent = (VkExtent2D){1, 1}; c->maxImageExtent = (VkExtent2D){1920, 1080};
-    c->maxImageArrayLayers = 1; c->currentTransform = VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR;
+    // Report the console's surface, as hle_vk.m does: 1280x720 handheld / 1920x1080 docked, IDENTITY as the current
+    // transform (INHERIT stays supported for the game that asks for it). The guest now draws into its own virtual
+    // images at this extent, so the phone's portrait swapchain never reaches it.
+    c->currentExtent = dv_surf_ext(); c->minImageExtent = (VkExtent2D){1, 1}; c->maxImageExtent = (VkExtent2D){1920, 1080};
+    c->maxImageArrayLayers = 1; c->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     c->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR;
     c->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     c->supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -404,7 +421,14 @@ VK(vkCreateRenderPass, VkResult, VkDevice d, const VkRenderPassCreateInfo *ci, c
     (void)d; (void)a;
     VkRenderPassCreateInfo c = *ci; c.pNext = NULL;
     VkResult r = vk.vkCreateRenderPass(V.dev, &c, NULL, out);
+    if (r == VK_SUCCESS && ci->attachmentCount) {
+        DVLOG_SOME(8, "RenderPass %u attachments", ci->attachmentCount);
+        for (uint32_t i = 0; i < ci->attachmentCount; i++)
+            DVLOG_SOME(8, "  attachment %u format=%d storeOp=%d stencilStoreOp=%d finalLayout=%d", i, ci->pAttachments[i].format,
+                       ci->pAttachments[i].storeOp, ci->pAttachments[i].stencilStoreOp, ci->pAttachments[i].finalLayout);
+    }
     if (r == VK_SUCCESS && dv_nrp < 128 && ci->attachmentCount) {
+        dv_rp_final[dv_nrp] = ci->pAttachments[0].finalLayout;
         uint32_t n = ci->attachmentCount;
         VkAttachmentDescription *ad = calloc(n, sizeof *ad);
         if (ad) {
@@ -412,6 +436,9 @@ VK(vkCreateRenderPass, VkResult, VkDevice d, const VkRenderPassCreateInfo *ci, c
                 ad[i] = ci->pAttachments[i];
                 ad[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 ad[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                // The game copies out of an attachment while its pass is open. Apple encodes that copy inside the pass;
+                // on a tile-based driver the pass must be ended around it, so the tile has to be stored to memory first.
+                ad[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                 ad[i].initialLayout = ad[i].finalLayout;
             }
             VkRenderPassCreateInfo lc = c; lc.pAttachments = ad;
@@ -438,7 +465,12 @@ VK(vkCreateFramebuffer, VkResult, VkDevice d, const VkFramebufferCreateInfo *ci,
     if (getenv("DM_VK_LOG")) VLOG("Framebuffer %u attachments %ux%u swap=%d", ci->attachmentCount, ci->width, ci->height, sw);
     VkFramebufferCreateInfo c = *ci; c.pNext = NULL;
     VkResult r = vk.vkCreateFramebuffer(V.dev, &c, NULL, out);
-    if (r == VK_SUCCESS && sw && dv_nfb < 64) dv_swap_fb[dv_nfb++] = *out;
+    if (r == VK_SUCCESS && sw && dv_nfb < 64) {
+        int vi = -1;
+        VkImage im = ci->pAttachments ? dv_img_of_view(ci->pAttachments[0]) : VK_NULL_HANDLE;
+        for (int j = 0; j < g_nvimg; j++) if (g_vimg[j] == im) { vi = j; break; }
+        dv_swap_fb[dv_nfb] = *out; dv_fb_vidx[dv_nfb] = vi; dv_nfb++;
+    }
     if (r == VK_SUCCESS && ci->attachmentCount >= 2 && dv_nefb < 16) dv_efb_fb[dv_nefb++] = *out;
     return r;
 }
@@ -506,6 +538,19 @@ static void dv_resume_rp(VkCommandBuffer cb) {
 }
 VK(vkCmdBeginRenderPass, void, VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents contents) {
     if (getenv("DM_VK_LOG")) VLOG("CmdBeginRenderPass fb=%p swapfb=%d efbfb=%d", (void *)(uintptr_t)bi->framebuffer, dv_is_swap_fb(bi->framebuffer), dv_is_efb_fb(bi->framebuffer));
+    if (dv_is_swap_fb(bi->framebuffer)) {   // remember the layout the guest will leave this virtual image in, for the host blit
+        for (int i = 0; i < dv_nfb; i++) if (dv_swap_fb[i] == bi->framebuffer && dv_fb_vidx[i] >= 0) {
+            for (int j = 0; j < dv_nrp; j++) if (dv_rp_orig[j] == bi->renderPass) {
+                if (dv_rp_final[j]) g_vlayout[dv_fb_vidx[i]] = dv_rp_final[j];
+                break;
+            }
+            break;
+        }
+    }
+    if (dv_is_efb_fb(bi->framebuffer)) {   // the layout the EFB is really left in, instead of the hardcoded GENERAL in the blit
+        for (int j = 0; j < dv_nrp; j++) if (dv_rp_orig[j] == bi->renderPass) { if (dv_rp_final[j]) g_efb_layout = dv_rp_final[j]; break; }
+        static int told; if (!told++) VLOG("EFB pass finalLayout=%d", (int)g_efb_layout);
+    }
     dv_open_rp(cb, bi);
     VkRenderPassBeginInfo c = *bi; c.pNext = NULL; NEED_V(vkCmdBeginRenderPass); p_vkCmdBeginRenderPass(cb, &c, contents);
 }
@@ -540,7 +585,7 @@ VK(vkCmdPipelineBarrier, void, VkCommandBuffer cb, VkPipelineStageFlags src, VkP
     NEED_V(vkCmdPipelineBarrier); p_vkCmdPipelineBarrier(cb, src, dst, dep, nm, mb, nb, bb, ni, ib);
 }
 VK(vkCmdCopyImage, void, VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageCopy *r) {
-    if (getenv("DM_VK_LOG")) VLOG("CmdCopyImage %u regions src=%p dst=%p swap=%d", n, (void *)(uintptr_t)s, (void *)(uintptr_t)d, dv_is_swap_image(d));
+    if (getenv("DM_VK_LOG")) VLOG("CmdCopyImage %u regions src=%p dst=%p oldLayout=%d newLayout=%d swap=%d", n, (void *)(uintptr_t)s, (void *)(uintptr_t)d, sl, dl, dv_is_swap_image(d));
     if (dv_rp_active(cb)) { dv_close_rp(cb); }   // Vulkan forbids copies inside a pass
     NEED_V(vkCmdCopyImage); p_vkCmdCopyImage(cb, s, sl, d, dl, n, r);
     dv_resume_rp(cb);
@@ -577,10 +622,15 @@ VK(vkCreateFence, VkResult, VkDevice d, const VkFenceCreateInfo *ci, const VkAll
     return r;
 }
 VK(vkDestroyFence, void, VkDevice d, VkFence f, const VkAllocationCallbacks *a) { (void)d; (void)a; vk.vkDestroyFence(V.dev, f, NULL); }
-VK(vkResetFences, VkResult, VkDevice d, uint32_t n, const VkFence *f) { (void)d; return vk.vkResetFences(V.dev, n, f); }
+VK(vkResetFences, VkResult, VkDevice d, uint32_t n, const VkFence *f) {
+    (void)d; static unsigned k; unsigned call = ++k;
+    if (getenv("DM_VK_LOG") && (call <= 8 || call % 256 == 0)) VLOG("ResetFences n=%u first=%p (call %u)", n, n ? (void *)(uintptr_t)f[0] : NULL, call);
+    return vk.vkResetFences(V.dev, n, f);
+}
 VK(vkGetFenceStatus, VkResult, VkDevice d, VkFence f) {
     (void)d; VkResult r = vk.vkGetFenceStatus(V.dev, f);
-    if (getenv("DM_VK_LOG")) VLOG("GetFenceStatus %p -> %d", (void *)(uintptr_t)f, r);
+    static unsigned k; unsigned call = ++k;   // an error is always logged; successes only at the start, so a poll loop stays readable
+    if (getenv("DM_VK_LOG") && ((r != VK_SUCCESS && r != VK_NOT_READY) || call <= 8)) VLOG("GetFenceStatus %p -> %d (call %u)", (void *)(uintptr_t)f, r, call);
     return r;
 }
 VK(vkWaitForFences, VkResult, VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t ns) {
@@ -610,19 +660,22 @@ VK(vkCreateQueryPool, VkResult, VkDevice d, const VkQueryPoolCreateInfo *ci, con
 }
 VK(vkDestroyQueryPool, void, VkDevice d, VkQueryPool p, const VkAllocationCallbacks *a) { (void)d; (void)a; NEED_V(vkDestroyQueryPool); p_vkDestroyQueryPool(V.dev, p, NULL); }
 VK(vkGetQueryPoolResults, VkResult, VkDevice d, VkQueryPool p, uint32_t first, uint32_t n, size_t sz, void *out, VkDeviceSize stride, VkQueryResultFlags f) {
-    (void)d; NEED_R(vkGetQueryPoolResults); return p_vkGetQueryPoolResults(V.dev, p, first, n, sz, out, stride, f);
+    (void)d; static unsigned k; unsigned call = ++k;
+    if (getenv("DM_VK_LOG") && (call <= 8 || call % 256 == 0)) VLOG("GetQueryPoolResults pool=%p first=%u n=%u flags=%#x (call %u)", (void *)(uintptr_t)p, first, n, f, call);
+    NEED_R(vkGetQueryPoolResults); return p_vkGetQueryPoolResults(V.dev, p, first, n, sz, out, stride, f);
 }
 
 // ---------- Swapchain and present ----------
 // Do not make a second surface over the launcher's window: the replay's present thread takes that window and
-// vkCreateAndroidSurfaceKHR races with it (VK_ERROR_SURFACE_LOST_KHR). Use the replay's swapchain and images instead;
-// the replay keeps presenting them, so the game's draws appear on its own frames.
+// vkCreateAndroidSurfaceKHR races with it (VK_ERROR_SURFACE_LOST_KHR). The replay keeps the real phone swapchain;
+// the guest gets its own virtual images at the extent/format it asked for (hle_vk.m:1469-1480) and the host blit
+// puts the presented virtual image into the phone swapchain.
 static VkSwapchainKHR g_swap;
 static VkImage g_img[8];
 static uint32_t g_nimg, g_w, g_h, g_last_idx;
 static VkFormat g_fmt;
 static int dv_is_swap_image(VkImage img) {
-    for (uint32_t i = 0; i < g_nimg; i++) if (g_img[i] == img) return 1;
+    for (int i = 0; i < g_nvimg; i++) if (g_vimg[i] == img) return 1;
     return 0;
 }
 // Hagi never reaches its own vkQueuePresentKHR hook in this bring-up: it blocks on the next real acquire instead. Drive
@@ -640,22 +693,55 @@ static void dv_blit_init(void) {
 }
 static void dv_present_blit(uint32_t idx) {
     dv_blit_init();
-    if (!g_bcb || !dv_efb_img || !g_swap) return;
+    if (!g_bcb || !g_swap) return;
+    int vi = atomic_load_explicit(&g_vpresent, memory_order_acquire);
+    int use_v = vi >= 0 && vi < g_nvimg && g_vimg[vi] != VK_NULL_HANDLE;
+    if (!use_v && !dv_efb_img) return;
+    VkImage src = use_v ? g_vimg[vi] : dv_efb_img;
+    uint32_t sw = use_v ? g_vw : dv_efb_w, sh = use_v ? g_vh : dv_efb_h;
+    VkImageLayout sl = use_v ? g_vlayout[vi] : g_efb_layout;
+    static int told_layout; if (sl != VK_IMAGE_LAYOUT_GENERAL && !told_layout++) VLOG("blit source layout now %d", sl);
+    int crop[4] = {0, 0, (int)sw, (int)sh};
+    {   // Apple's present shows only the vi layer crop (hle_vk.m:1523-1527), for either source
+        int c[4]; dm_vi_layer_crop(c);
+        if (c[2] > 0 && c[3] > 0 && c[0] >= 0 && c[1] >= 0 && c[0] + c[2] <= (int)sw && c[1] + c[3] <= (int)sh) {
+            crop[0] = c[0]; crop[1] = c[1]; crop[2] = c[2]; crop[3] = c[3];
+        }
+    }
     pthread_mutex_lock(&V.qmu);
-    vk.vkWaitForFences(V.dev, 1, &g_bfence, VK_TRUE, 1000000000ull); vk.vkResetFences(V.dev, 1, &g_bfence);
+    // Turnip reports VK_ERROR_DEVICE_LOST from vkWaitForFences on a valid fence while the queue keeps working (the same
+    // behaviour the guest's hook at vkWaitForFences works around). Poll the fence status instead, and still surface any
+    // real error instead of ignoring it.
+    uint64_t wt0 = now_ns(); VkResult wr = VK_NOT_READY;
+    for (;;) {
+        wr = vk.vkGetFenceStatus(V.dev, g_bfence);
+        if (wr == VK_SUCCESS) break;
+        if (wr != VK_NOT_READY || now_ns() - wt0 >= 1000000000ull) {
+            VRED("direct vk: blit fence status -> %d (vka_hung=%d), present skipped", wr, vka_hung());
+            pthread_mutex_unlock(&V.qmu); return;
+        }
+        usleep(200);
+    }
+    vk.vkResetFences(V.dev, 1, &g_bfence);
     vk.vkResetCommandBuffer(g_bcb, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vk.vkBeginCommandBuffer(g_bcb, &bi);
     VkImageMemoryBarrier b[2] = {
         {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, V.qf, V.qf, dv_efb_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
+         sl, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, V.qf, V.qf, src, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
         {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, V.qf, V.qf, g_img[idx], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
     };
     vk.vkCmdPipelineBarrier(g_bcb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, b);
-    VkImageBlit r = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {dv_efb_w, dv_efb_h, 1}},
+    VkImageBlit r = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{crop[0], crop[1], 0}, {crop[0] + crop[2], crop[1] + crop[3], 1}},
                      {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {g_w, g_h, 1}}};
-    vk.vkCmdBlitImage(g_bcb, dv_efb_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r, VK_FILTER_LINEAR);
+    vk.vkCmdBlitImage(g_bcb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r, VK_FILTER_LINEAR);
+    if (use_v) {   // leave the virtual image in the layout a swapchain image is expected to be in
+        VkImageMemoryBarrier back = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_READ_BIT, 0,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, V.qf, V.qf, src, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        vk.vkCmdPipelineBarrier(g_bcb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &back);
+        g_vlayout[vi] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    }
     VkImageMemoryBarrier done = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, V.qf, V.qf, g_img[idx], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     vk.vkCmdPipelineBarrier(g_bcb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &done);
@@ -664,7 +750,9 @@ static void dv_present_blit(uint32_t idx) {
                        .commandBufferCount = 1, .pCommandBuffers = &g_bcb, .signalSemaphoreCount = 1, .pSignalSemaphores = &g_bsig};
     VkResult sr = vk.vkQueueSubmit(V.q, 1, &si, g_bfence);
     pthread_mutex_unlock(&V.qmu);
-    static int n; if ((n++ % 100) == 0) VLOG("blit submit %p -> %d", (void *)(uintptr_t)dv_efb_img, sr);
+    static unsigned n; unsigned k = ++n;
+    if (getenv("DM_VK_LOG") && (k <= 8 || k % 100 == 0)) VLOG("blit submit %u src=%p virtual=%d crop=%d,%d %dx%d layout=%d -> %d",
+        k, (void *)(uintptr_t)src, use_v, crop[0], crop[1], crop[2], crop[3], sl, sr);
 }
 static void dv_sync_swap(void) {
     uint64_t sw = vka_swap();
@@ -697,8 +785,19 @@ static void *dv_present_thread(void *arg) {
     }
     return NULL;
 }
+static void dv_vfree(void) {
+    atomic_store(&g_vpresent, -1);
+    for (int i = 0; i < g_nvimg; i++) {
+        if (g_vimg[i]) vk.vkDestroyImage(V.dev, g_vimg[i], NULL);
+        if (g_vmem[i]) vk.vkFreeMemory(V.dev, g_vmem[i], NULL);
+        g_vimg[i] = VK_NULL_HANDLE; g_vmem[i] = VK_NULL_HANDLE;
+    }
+    g_nvimg = 0;
+}
 VK(vkCreateSwapchainKHR, VkResult, VkDevice d, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out) {
-    (void)d; (void)ci; (void)a;
+    (void)d; (void)a;
+    if (getenv("DM_VK_LOG")) VLOG("CreateSwapchain %ux%u format=%d minImages=%u usage=%#x preTransform=%#x presentMode=%d",
+        ci->imageExtent.width, ci->imageExtent.height, ci->imageFormat, ci->minImageCount, ci->imageUsage, ci->preTransform, ci->presentMode);
     for (int i = 0; i < 300 && !vka_swap(); i++) usleep(10000);   // the present thread creates it after taking the window
     uint64_t sw = vka_swap();
     if (!sw) { DVRED("direct vk: the replay has no swapchain to share"); return VK_ERROR_SURFACE_LOST_KHR; }
@@ -707,22 +806,51 @@ VK(vkCreateSwapchainKHR, VkResult, VkDevice d, const VkSwapchainCreateInfoKHR *c
     vka_swap_extent(&g_w, &g_h);
     g_nimg = vka_swap_images((uint64_t *)g_img, 8);
     vka_present_direct(1);   // the replay stops presenting its own frames; this front end drives the shared swapchain
+
+    // Give the guest virtual images of its own, at the extent/format it asked for, as hle_vk.m:1469-1480 does. The
+    // replay's 1080x2400 phone swapchain is only the host blit's destination.
+    dv_vfree();
+    uint32_t nv = ci->minImageCount ? ci->minImageCount : 1; if (nv > VMAX) nv = VMAX;
+    for (uint32_t i = 0; i < nv; i++) {
+        VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = ci->imageFormat,
+            .extent = {ci->imageExtent.width, ci->imageExtent.height, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = ci->imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        VkResult r = vk.vkCreateImage(V.dev, &ii, NULL, &g_vimg[i]);
+        if (r) { VRED("direct vk: virtual swapchain image %u (%ux%u format %d usage %#x): %d", i, ci->imageExtent.width, ci->imageExtent.height, ci->imageFormat, ii.usage, r);
+                 dv_vfree(); return r; }
+        VkMemoryRequirements mr = {0}; vk.vkGetImageMemoryRequirements(V.dev, g_vimg[i], &mr);
+        uint32_t mt = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        if (mt == UINT32_MAX) mt = vka_mem_type(mr.memoryTypeBits, 0, 0);
+        if (mt == UINT32_MAX) { VRED("direct vk: no memory type for virtual swapchain image %u", i); dv_vfree(); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt};
+        r = vk.vkAllocateMemory(V.dev, &ai, NULL, &g_vmem[i]);
+        if (!r) r = vk.vkBindImageMemory(V.dev, g_vimg[i], g_vmem[i], 0);
+        if (r) { VRED("direct vk: virtual swapchain image %u memory: %d", i, r); dv_vfree(); return r; }
+        g_vlayout[i] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        g_nvimg++;
+    }
+    g_vw = ci->imageExtent.width; g_vh = ci->imageExtent.height; g_vfmt = ci->imageFormat;
+    g_last_idx = 0;
+
     static pthread_t g_pth; static int g_pth_on;
     if (!g_pth_on) { g_pth_on = 1; pthread_create(&g_pth, NULL, dv_present_thread, NULL); }
-    DVLOG("using the replay swapchain %ux%u format %d, %u images", g_w, g_h, g_fmt, g_nimg);
+    DVLOG("replay swapchain %ux%u format %d, %u images; guest has %d virtual images %ux%u format %d", g_w, g_h, g_fmt, g_nimg, g_nvimg, g_vw, g_vh, g_vfmt);
     *out = g_swap; return VK_SUCCESS;
 }
-VK(vkDestroySwapchainKHR, void, VkDevice d, VkSwapchainKHR s, const VkAllocationCallbacks *a) { (void)d; (void)s; (void)a; }
+VK(vkDestroySwapchainKHR, void, VkDevice d, VkSwapchainKHR s, const VkAllocationCallbacks *a) {
+    (void)d; (void)s; (void)a; dv_vfree();   // the replay swapchain belongs to vka_present.c, keep it
+}
 VK(vkGetSwapchainImagesKHR, VkResult, VkDevice d, VkSwapchainKHR s, uint32_t *n, VkImage *img) {
     (void)d; (void)s;
-    if (!img) { *n = g_nimg; return VK_SUCCESS; }
-    uint32_t k = *n < g_nimg ? *n : g_nimg;
-    for (uint32_t i = 0; i < k; i++) img[i] = g_img[i];
-    *n = k; return k < g_nimg ? VK_INCOMPLETE : VK_SUCCESS;
+    if (!img) { *n = g_nvimg; return VK_SUCCESS; }
+    uint32_t k = *n < (uint32_t)g_nvimg ? *n : (uint32_t)g_nvimg;
+    for (uint32_t i = 0; i < k; i++) img[i] = g_vimg[i];
+    *n = k; return k < (uint32_t)g_nvimg ? VK_INCOMPLETE : VK_SUCCESS;
 }
 VK(vkAcquireNextImageKHR, VkResult, VkDevice d, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence f, uint32_t *out) {
     (void)d; (void)s; (void)timeout;
-    *out = g_last_idx++ % (g_nimg ? g_nimg : 1);   // non-blocking: a real acquire deadlocks once the game stops presenting
+    *out = g_last_idx++ % (g_nvimg ? (uint32_t)g_nvimg : 1);   // non-blocking: a real acquire deadlocks once the game stops presenting
     // The game waits on these in its submits. Signal them here, as a real acquire would.
     if (sem) {
         NEED_R(vkSignalSemaphore);
@@ -739,9 +867,14 @@ VK(vkAcquireNextImageKHR, VkResult, VkDevice d, VkSwapchainKHR s, uint64_t timeo
 }
 VK(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {
     (void)q;
-    VkResult r = vk.vkQueuePresentKHR(V.q, pi);
-    if (getenv("DM_VK_LOG")) VLOG("QueuePresent -> %d, swaps %u index %u", r, pi->swapchainCount, pi->swapchainCount ? pi->pImageIndices[0] : 999);
-    return r;
+    static int told;   // loud: the guest has never reached this hook in the bring-up runs
+    if (!told++) LOG("[vk] GUEST QueuePresentKHR reached: swaps %u index %u", pi->swapchainCount, pi->swapchainCount ? pi->pImageIndices[0] : 999);
+    // Do not present the replay's phone swapchain from the guest: the host present thread owns it. Hand the virtual
+    // image index to that thread instead; it blits the image (with the vi crop) into the phone swapchain.
+    if (pi->swapchainCount && pi->pImageIndices[0] < (uint32_t)g_nvimg)
+        atomic_store(&g_vpresent, (int)pi->pImageIndices[0]);
+    if (pi->pResults) for (uint32_t i = 0; i < pi->swapchainCount; i++) pi->pResults[i] = VK_SUCCESS;
+    return VK_SUCCESS;
 }
 
 // Everything else the console driver exposes is left to the named unimplemented stubs for now; the list grows as
