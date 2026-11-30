@@ -378,6 +378,7 @@ VK(vkCreateGraphicsPipelines, VkResult, VkDevice d, VkPipelineCache cache, uint3
     for (uint32_t i = 0; i < n; i++) {
         VkGraphicsPipelineCreateInfo c = ci[i]; c.pNext = NULL;
         VkResult r = vk.vkCreateGraphicsPipelines(V.dev, VK_NULL_HANDLE, 1, &c, NULL, &out[i]);
+        if (r != VK_SUCCESS && getenv("DM_VK_LOG")) VLOG("CreateGraphicsPipelines %u -> %d", i, r);
         if (r != VK_SUCCESS) return r;
     }
     return VK_SUCCESS;
@@ -691,7 +692,7 @@ static void *dv_present_thread(void *arg) {
         VkResult pr = vk.vkQueuePresentKHR(V.q, &pi);
         pthread_mutex_unlock(&V.qmu);
         static int n; if ((n++ % 100) == 0) VLOG("host present idx %u -> %d", idx, pr);
-        if (pr == VK_SUCCESS) { dm_guest_frame_tick(); dm_vk_present_signal(); }   // the guest waits on events signalled by present completion
+        if (pr == VK_SUCCESS) dm_guest_frame_tick();
         if (pr != VK_SUCCESS) dv_sync_swap();
     }
     return NULL;

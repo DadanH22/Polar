@@ -616,24 +616,6 @@ static int sig_obj(uint32_t h, int *bad) {    // 1 = signaled (holding G)
 }
 // A synchronization object became signaled (an event, or a thread that exited): wake the WaitSynchronization waiters whose handle set holds it, so they re-check (holding G).
 // It used to wake every such waiter on every signal; each then re-checked its handles and went back to sleep, a wake-up per waiting thread per signal
-static void wake_sync_waiters(const void *obj);
-// Present completion on the direct-Vulkan front end: signal any event a guest thread is currently waiting on, as the
-// Apple Vulkan layer's present hand-off does. Gated by DM_VK_DIRECT, so no other game's waits are touched.
-void dm_vk_present_signal(void) {
-    if (!getenv("DM_VK_DIRECT")) return;
-    pthread_mutex_lock(&G);
-    for (unsigned i = 1; i < MAX_H; i++) if (g_h[i].type == O_EVENT_W) {
-        event_t *e = g_h[i].obj; if (!e || e->signaled) continue;
-        int wanted = 0;
-        for (thr_t *w = g_wait; w && !wanted; w = w->next) if (w->wkind == 4)
-            for (int k = 0; k < w->whn; k++) {
-                unsigned hi = w->whs[k] - 0x1000;
-                if (hi && hi < MAX_H && g_h[hi].obj == e) { wanted = 1; break; }
-            }
-        if (wanted) { e->signaled = 1; wake_sync_waiters(e); }
-    }
-    pthread_mutex_unlock(&G);
-}
 static void wake_sync_waiters(const void *obj) {
     for (thr_t *w = g_wait; w; ) { thr_t *n = w->next;
         if (w->wkind == 4) { int hit = !w->whs;
@@ -1333,6 +1315,7 @@ void hle_bind_system_event(void *ev, int autoclear) {      // Must be called on 
     uint32_t r = create(ev, autoclear, 1);
     if (r) die("CreateSystemEvent failed %#x", r);
     wh = getw(ev);
+    if (getenv("DM_WAIT_TRACE") && wh >= 0x1008 && wh <= 0x1010) LOG("[wait] bind system event wh=%#x ev=%p from=%p", wh, ev, __builtin_return_address(0));
     pthread_mutex_lock(&g_se_lock);
     if (g_nse >= (int)(sizeof g_se / sizeof g_se[0])) die("SystemEvent binding table full");
     g_se[g_nse].ev = ev; g_se[g_nse].wh = wh; g_se[g_nse++].id = g_next_se_id++;
@@ -1367,6 +1350,7 @@ int hle_signal_system_event_binding(uint64_t binding) {
     for (int i = 0; i < g_nse; i++) if (g_se[i].id == binding) { wh = g_se[i].wh; break; }
     pthread_mutex_unlock(&g_se_lock);
     event_t *e = wh ? h_get(wh, O_EVENT_W) : NULL;
+    if (getenv("DM_WAIT_TRACE") && (wh == 0x1009 || wh == 0x100c)) LOG("[wait] binding signal %#x -> %d", wh, e != NULL);
     if (e) { e->signaled = 1; wake_sync_waiters(e); }
     pthread_mutex_unlock(&G);
     return e != NULL;
@@ -1378,6 +1362,7 @@ void hle_signal_system_event(void *ev) {   // An unbound one is bound on the spo
         pthread_mutex_lock(&g_se_lock); uint32_t wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
         if (wh) {
             event_t *e = h_get(wh, O_EVENT_W);
+            if (getenv("DM_WAIT_TRACE") && (wh == 0x1009 || wh == 0x100c)) LOG("[wait] system event signal %#x", wh);
             if (!e) die("SystemEvent write-end handle invalid %#x", wh);
             e->signaled = 1; wake_sync_waiters(e);
             pthread_mutex_unlock(&G);
