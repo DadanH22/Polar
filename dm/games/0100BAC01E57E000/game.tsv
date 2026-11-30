@@ -25,9 +25,9 @@ zip_store	.metallib
 
 # ---- Memory (profile_guess.py: the NPDM declares 16 MB of system resource and main sets a heap) ----
 # profile_guess left a 128 MB heap region (reserve 0x140000000): nninitStartup's SetMemoryHeapSize asked for 0x86c00000 and aborted (Result 0x1003).
-# The heap region is the reserve less the alias and stack regions (0x118000000 + 0x10000000 + 0x10000000 below it): 0x90000000 holds the request.
+# The heap region is the reserve less the alias and stack regions (0x40000000 + 0x10000000 below it): 0xB8000000 holds the request.
 mem_reserve	0x1C8000000
-mem_alias	0x118000000
+mem_alias	0x40000000
 mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x1000000
