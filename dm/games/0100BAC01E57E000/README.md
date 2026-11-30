@@ -10,6 +10,7 @@ Base game 1.0.3 (NCM version `v196608`, no update in the supplied package), SDK 
 - **NPDM.** Declares 16 MB of system resource, and `main` sets a heap, so the profile uses the large `mem_reserve` / `mem_alias` split (guessed, not measured).
 - **RomFS.** Folders `ai`, `asset`, `bgm`, `dialogue`, `movie`, `scene`, `script_*`, `se`, `system`, `table_*`, `ui_*`, `vfx`; `shader_list.txt` and `ui_shader_list.txt` name the shaders.
 - **Shader tables.** Produced by `dm/gfx/tools/shader_split.py` reading the RomFS inside the `.nup`; `shader_groups` is a first guess (`/vfx/`, `/ui_`, rest).
+- **Resolved: abort in `nninitStartup` (`main+0x8c2780`, Result `0x1003`).** The first phone run logged `SetHeapSize OOM: req 0x86c00000 > cap 0x8000000`: the guessed `mem_reserve` `0x140000000` left only a 128 MB heap region beside the 4.4 GB alias region. `mem_reserve` is now `0x1C8000000` (heap region `0x90000000`). Not yet re-run on a phone.
 
 ## Open
 
