@@ -385,6 +385,19 @@ static void watch_install(void) {
                pthread_t t; pthread_create(&t, NULL, poll_run, NULL); pthread_detach(t); } }
     watch_start();
 }
+// Set the watch from a host callback (an observation gate that knows the object's guest address at run time).
+void dm_probe_watch_at(uint64_t want, uint32_t len) {
+    if (!want || !len || len > 8) return;
+    if (g_wat == want && g_wlen == len) return;
+    if (!g_wpsz) {
+        g_wpsz = (uint64_t)getpagesize(); dm_fault_hook_register(watch_fault);
+        pthread_t t; if (!pthread_create(&t, NULL, watch_arm, NULL)) pthread_detach(t);
+    } else if (g_wpg) mprotect((void *)g_wpg, g_wpsz, PROT_READ | PROT_WRITE);
+    if (want + len > (want & ~(g_wpsz - 1)) + g_wpsz) return;   // the bytes must lie in one page
+    atomic_store(&g_warmed, 0);
+    g_wat = want; g_wlen = len; g_wpg = want & ~(g_wpsz - 1);
+    LOG("write watch moved to %#llx + %#llx", (unsigned long long)g_wat, (unsigned long long)g_wlen);
+}
 static void watch_start(void) {   // DM_PROBE_WATCH at start, or later through the live control (probe_live)
     const char *e = getenv("DM_PROBE_WATCH"); if (!e) return;
     char *end; uint64_t want = strtoull(e, &end, 16);

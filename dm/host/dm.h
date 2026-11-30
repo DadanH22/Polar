@@ -156,6 +156,7 @@ int dm_is_guest_thread(void);          // hle_thread.c: the calling thread has a
 void crash_watch_hold(int on);         // crash.c: the watchdog counts no stall while the app is suspended (paused, background)
 uint64_t dm_guest_lr(void);             // guest LR of the current thread at its last SVC, for bring-up diagnostics
 uint64_t dm_guest_sp(void);             // guest SP from that SVC gate frame, for bring-up diagnostics
+void dm_probe_watch_at(uint64_t addr, uint32_t len);   // move the write watch to a guest address discovered at run time
 void dm_guest_frame_tick(void);        // Called on every present (hle_nvn.c): when DM_DETCLOCK is on, advances the guest clock by one fixed step
 uint64_t dm_nvn_frame_count(void);
 uint64_t dm_nvn_sub_cpu_ns(void);     // Cumulative CPU nanoseconds of submit (excluding present)
