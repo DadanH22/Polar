@@ -1,0 +1,36 @@
+# Game profile of Ys X: Nordics (Switch, base game 1.0.3). Provisional: made from the game's .nup by dm/games/profile_guess.py; bring-up on Android is open.
+# Format: key <TAB> value; several values of one key are separated by spaces; one build row per version; comments must be on their own line.
+
+# ---- Identity ----
+title_id	0100BAC01E57E000
+program_id	0100BAC01E57E000
+
+# ---- App ----
+name	Ys X: Nordics
+ipa	YsXNordics.ipa
+app_category	public.app-category.action-games
+pad_layout	full
+
+# ---- Versions ----
+# the .nup's base package (NCM version 196608, meta version 1.0.3) holds the only build
+build	v196608	1.0.3	main=c55f6b8aefa54324c8e3debe0912c57c	sdk=71b1a025aa30641a53aa4fc53ca742a6
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie; the host supplies its imported entry points.
+modules	main sdk
+romfs_marker	scene
+zip_store	.metallib
+
+# ---- Memory (profile_guess.py: the NPDM declares 16 MB of system resource and main sets a heap) ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+# GLSLC outputs are embedded in main; the RomFS lists them in shader_list.txt and ui_shader_list.txt
+shader_groups	/vfx/=effect /ui_=layout /=other
+shader_note	Ys X: Nordics shaders
