@@ -109,10 +109,15 @@ static uint64_t g_next_id = 0x51;
 static uint64_t g_last_exit_id;   // stored, never printed in thread_exit: that may run on a tiny guest stack
 static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
 
+module_t *module_of(const void *p);
 static uint32_t h_new(int type, void *obj) {     // Caller holds G
     for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj;
         uint32_t made = 0x1000 + i;
-        if (getenv("DM_WAIT_TRACE") && made >= 0x1008 && made <= 0x1010) { thr_t *c = pthread_getspecific(g_keythr); LOG("[wait] new handle %#x type=%d by th=%llu", made, type, (unsigned long long)(c ? c->id : 0)); }
+        if (getenv("DM_WAIT_TRACE") && made >= 0x1008 && made <= 0x1010) {
+            thr_t *c = pthread_getspecific(g_keythr); uint64_t lr = c ? c->last_lr : 0; const module_t *m = module_of((void *)lr);
+            LOG("[wait] new handle %#x type=%d by th=%llu lr=%s+%#llx", made, type, (unsigned long long)(c ? c->id : 0),
+                m ? m->name : "?", m ? (unsigned long long)(lr - (uint64_t)m->base) : (unsigned long long)lr);
+        }
         return made; }
     die("handle table full");
 }
@@ -1240,6 +1245,14 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x45: {  // CreateEvent(→w1 write end, w2 read end)
         event_t *e = calloc(1, sizeof *e); e->refs = 2;
         pthread_mutex_lock(&G); uint32_t hw = h_new(O_EVENT_W, e), hr = h_new(O_EVENT_R, e); pthread_mutex_unlock(&G);
+        if (getenv("DM_WAIT_TRACE") && hw >= 0x1008 && hw <= 0x1010) {
+            uint64_t words[24]; uint64_t sp = regs[31];
+            if (!plat_mem_read(sp, words, sizeof words)) {
+                for (int i = 0; i < 24; i++) { const module_t *m = module_of((void *)(uintptr_t)words[i]);
+                    if (m && !strcmp(m->name, "main") && words[i] > (uint64_t)m->base)
+                        LOG("[wait] CreateEvent %#x caller frame main+%#llx", hw, (unsigned long long)(words[i] - (uint64_t)m->base)); }
+            }
+        }
         regs[0] = 0; regs[1] = hw; regs[2] = hr; return 1;
     }
     case 0x11: case 0x12: case 0x17: {  // SignalEvent(write end) / ClearEvent(either end) / ResetSignal(read end, error if not signaled)
