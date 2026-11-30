@@ -137,7 +137,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [South Park: The Stick of Truth](#south-park-the-stick-of-truth) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Super Mario Bros. Wonder - Nintendo Switch 2 Edition](#super-mario-bros-wonder---nintendo-switch-2-edition) | 1 | 0 | 0 | 0 | 0 | `build` → `host` |
-| [Super Mario Galaxy](#super-mario-galaxy) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
+| [Super Mario Galaxy](#super-mario-galaxy) | 1 | 1 | 0 | 0 | 0 | `build` → `game` |
 | [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 11 | 0 | 0 | 1 | 0 | `game` |
 | [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 1 | 0 | 0 | 2 | 0 | `game` |
 | [Teenage Mutant Ninja Turtles: Shredder's Revenge](#teenage-mutant-ninja-turtles-shredders-revenge) | 0 | 0 | 0 | 1 | 0 | `game` |
@@ -786,8 +786,9 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **`build` → `game`**, runtime, blocked: open: the values the game wants are only partly reproduced by the direct-Vulkan front end, checked: the trap is `brk #0` at main+0x4d26e0 in the 1.3.1 build whose ID is the row above; no other build on hand: swapchain assert trap → ret. The game's own assert on console-only swapchain values; the host cannot make a phone surface report them exactly, so the trap is the only reachable place to change
 
-- **1.3.1 `main`** `9d08cadc…` ([patches.py:8](../../dm/games/010099C022B96000/patches.py#L8))
+- **1.3.1 `main`** `9d08cadc…` ([patches.py:10](../../dm/games/010099C022B96000/patches.py#L10))
   - cut `+0x4d26e0`: swapchain assert trap → ret (workaround, open: the Android surface differs)
+  - gate 41 at `+0x836c4`: LightEvent hand-off after ldr w9, [x20, x9]: x20 object, w8 flag at +0x400, w9 gate at +0x1553c (hle_mg_le.c)
 
 ### Super Smash Bros. Ultimate
 
