@@ -400,6 +400,14 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
 - **Found on:** [Metroid Dread](../../dm/games/010093801237C000/README.md).
 - **Check:** `t_audren_work` (a thread waiting for the render lock counts as host work).
 
+### A cutscene presenter blocked in the catch-up queue wait
+
+- **Symptom:** Alan Wake Remastered's cutscenes run at ~19-20 fps with a stall about once a second (`dm/tools/longframes.py`: 57 frames / 18.9 s "game thread waiting on a game thread"). The GPU is ~2 ms, the replay worker idle and there are no audio underruns. `DM_HITCH_DUMP` samples the presenting thread at 120 ms into a stall either in `AudioRenderSystem::Update`'s host `pthread_cond_timedwait` (marked `host-work`) or in the game's condvar woken by another guest worker; the two states alternate once per stall.
+- **Cause:** the call chain resolves to the HLE'd `_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm` (`sdk+0x7d98c` in that run). With nothing rendered since the previous update and a full four-slot catch-up queue, `hle_audren.c` waits up to 50 ms for the render thread to play one queued frame; the render thread only pops a frame when the output hands it a free block, so the wait stretches. The worker that wakes the presenter's condvar goes through the same Update, and both threads pay the wait in the same cycle. The 15 ms wait before it did not apply: `DM_AUDREN_WAIT=0` changed nothing, because it gated only that first wait.
+- **Fix:** `DM_AUDREN_WAIT=0` now skips the queue-full wait as well, so the switch means "no pacing wait" for both and the catch-up frame is rendered with its output discarded (as it already is when the wait times out). The default stays 50 ms because a DQXI S sound driver that never waits on the renderer event depends on that wait to keep real time ([above](#a-sound-driver-that-never-waits-on-the-renderer-event)). A phone run with the switch is open before choosing a game profile key or a different default.
+- **Found on:** [Alan Wake Remastered](../../dm/games/0100623017A58000/README.md#found-on-this-game).
+- **Check:** a run with `DM_HITCH_DUMP=120` and `DM_AUDREN_WAIT=0`: no `host-work` presents in the thread dumps, and the cutscene's frame times; `audren: render time … catch-up renders so far N` should keep climbing only as often as the game really updates.
+
 ### No virtual audio input devices (SDK 22)
 
 - **Symptom:** abort at boot in SDK 22's audio input subsystem when listing virtual audio input devices.
