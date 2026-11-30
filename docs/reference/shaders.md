@@ -220,6 +220,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Reader:** `mshd_shaders`.
 - **Found on:** [Metroid Dread](../../dm/games/010093801237C000/README.md) (MercurySteam's engine): 478 files, 1,342 stages, 1,010 unique keys (359 vertex, 651 pixel), 659 pairs.
 
+### Remedy RFX shader archives
+
+- **Symptom:** the split reports `shaders: 0` for a RomFS whose `shaders/build/switch/` holds 75 large `.shaderbin` files, although `main` imports `nvnBootstrapLoader` and the files begin with `RFX ` followed by the name of a shader source.
+- **Cause:** Remedy's compiled shader archive starts with `RFX `, a version word, a name and a list of included source files with their hashes; the NVN programs that follow hold no pointer table. Each program is a graphics code area ending exactly at its 0x880-byte control section, whose `+0x20` gives the control length and `+0x704` the code length. Vertex and pixel programs alternate. A reader that looks for BNSH, BAHS, GLSLC or SPIR-V finds none of them, and the generic loose-shader rule in `main` does not run on RomFS files whose magic is unknown.
+- **Fix:** `shader_split.py` recognises `RFX ` by magic (`rfx_shaders`) and scans for the control magic, taking the code area that ends at each control section. The usual control / code / stage check rejects a magic inside instructions or asset data, and `#RFX#var<n>` labels pair the alternating vertex and pixel programs. `test_rfx.py` covers both stages, the bad-length cases and the `scan_file_in` dispatch without game data.
+- **Found on:** [Alan Wake Remastered](../../dm/games/0100623017A58000/README.md): 2,265 distinct shaders (603 vertex, 1,658 pixel, 4 compute) and 3,797 pairs from 75 `.shaderbin` files, with a clean full split from the `.nup` read in place.
+
 ### SDF definitions in RE Engine PAKs
 
 - **How it is stored:** shader definitions (`SDF\0`, 2,685 files in the PAK view, [01](../agents/01-extract.md)): u16 version 1, u16 entry count, u64, then 0x108-byte entries from +0x10. Entry +0x10 holds six u64 offsets (vertex, hull, domain, geometry, pixel, compute; 0 = none), each to `{u32 control length, u32 code length}` followed by the control section (0x880 bytes) and the code area; compute code has no header. An entry's stages are one program, so its vertex / pixel stages are a pair. Empty definitions are 16 bytes of version 0.

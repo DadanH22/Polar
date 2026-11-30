@@ -17,6 +17,8 @@
 #       A game's own GLSLC outputs in a TextAsset are read too (FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition, Unity 2018.4: shader.switch.vfxsb, unity_text_glslc)
 #   · MSHD (MercurySteam, Metroid Dread system/shd/*.bshdat): each stage = a control section (+0x20 = control length; sometimes a small compiler option table follows) + the code area starting at the next code header;
 #       NV assembly text follows the first 0x880 bytes of the control section, and SASS disassembly text follows the code area. All 478 files hold "vertex, pixel" in pairs (1, 2 or 4 pairs), paired two by two in order
+#   · RFX (Remedy's compiled shader archives, Alan Wake Remastered shaders/build/switch/*.shaderbin): the file starts with 'RFX ', a name and a list of included source files, then NVN programs;
+#       every program is a code area immediately followed by its control section (+0x20 = control length, +0x704 = code length), vertex and pixel alternating, see rfx_shaders
 #   · G2S (Koei Tecmo's KTGL, Hyrule Warriors: Age of Calamity): GLSLC compiler outputs inside the IDRK entries of the RDB data files (zlib in chunks), see idrk_shaders;
 #       ROMANCE OF THE THREE KINGDOMS 8 REMAKE's newer RDB keeps them in .fdata files (a PDRK header, then IDRK entries of zlib or LZ4 chunks)
 #   · SPKG (the older KTGL of Fire Emblem: Three Houses): shader packages of G2S containers, loose and inside the LINKDATA archive DATA0.bin / DATA1.bin, see kt_shaders and linkdata_jobs
@@ -2435,6 +2437,26 @@ def raw_shaders(d, label, known=()):
         if why: print(f'[RED] {label} control section @{c:#x}: {why}; left out', flush=True)
     return out
 
+def rfx_shaders(d, label):
+    """NVN programs in Remedy's RFX shader archives (Alan Wake Remastered, shaders/build/switch/*.shaderbin): 'RFX ', a version word, a name, a list of included source files and their hashes,
+    then the programs. Every program is a graphics code area immediately followed by its 0x880-byte control section, in vertex / pixel pairs (Clear: 1 pair, StandardMaterial: 5,016,
+    Taken: 7,272, all strictly alternating). The code area has no pointer in the RFX header: it is the bytes of the control section's own length (+0x704) ending at that section, the form
+    raw_shaders' adjacency rule and Phyre's effects use. Scanning by the control magic, not by an RFX table, keeps the reader independent of the archive's metadata layout; the triple check
+    (control magic, code header and consistent lengths) rejects any magic inside instructions or asset data. The host's own shaders are the same control sections and code areas, so no
+    decoding of Remedy's bytecode is needed here."""
+    out = []
+    for m in re.finditer(re.escape(CTL_MAGIC), d):
+        c = m.start()
+        if c + 0x708 > len(d): continue
+        nctl = struct.unpack_from('<I', d, c + 0x20)[0]
+        n = struct.unpack_from('<I', d, c + 0x704)[0]
+        if not (0x760 <= nctl <= 1 << 16 and 0x80 <= n <= 1 << 22 and c + nctl <= len(d) and c - n >= 0): continue
+        ctl, code = d[c:c + nctl], d[c - n:c]
+        st = glslc_stage(ctl, code)
+        if not st or check(label, st, ctl, code): continue
+        out.append((f'{label}#RFX#var{len(out) // 2}', st, ctl, code))
+    return out
+
 def gpu_codeonly_shaders(d, label, out):
     """Shaders of Ubisoft's GPUCODEONLY archive (Immortals Fenyx Rising, Anvil): one or more code-only blobs,
     each a 0x10-byte header ('GPUCODEONLY', a version word) followed by code areas and their control sections.
@@ -4001,6 +4023,9 @@ def scan_whole(path, rel, head, found, trees):   # scan_file_in for a file no ar
     if d[:4] == b'SHN!':
         found += shn_shaders(d, '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if d[:4] == b'RFX ':   # Remedy's shader archives: NVN programs scan by control magic, no container table to decode
+        found += rfx_shaders(d, '/' + rel)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if d[:3] == b'\x1f\x8b\x08':   # standard gzip: Skyward Sword HD's Shaders.arc.gz wraps paired GLSLC outputs
         d = ungzip(d, '/' + rel); head = d[:16]   # later format probes inspect decoded bytes, not the gzip timestamp
     if head[4:5] == b'\x78' and path.endswith('.gz') and (z := gust_gz(d)) is not None: d = z   # Gust's chunked zlib (gust_gz)
@@ -4559,7 +4584,8 @@ def split_tables(results, big, files, dumps, J, common, zdicts, cache, targeted=
             if not x * y * z: red(f'compute shader {key}: control +{at[0]:#x} thread group is 0 ({where})')
             facts[key] = {'local': [x, y, z], 'shared': (sh + 15) // 16 * 16}
         if st in ('ts', 'ms'): facts[key] = mesh_facts(key, st, ctl, code, keys, mesh_pairs)
-    kinds = ' / '.join(k for k, hit in (('BNSH / BAHS', any('#BNSH@' in r[4] or '#BAHS@' in r[4] for r in rows)), ('Unity Shader', any('#var' in r[4] and '#PMAP@' not in r[4] and '#BNSH@' not in r[4] and '#MSHD#' not in r[4] and '#SDF#' not in r[4] and '#GLSLC@' not in r[4] and '#SNVN@' not in r[4] for r in rows)),
+    kinds = ' / '.join(k for k, hit in (('BNSH / BAHS', any('#BNSH@' in r[4] or '#BAHS@' in r[4] for r in rows)), ('Unity Shader', any('#var' in r[4] and '#RFX#' not in r[4] and '#PMAP@' not in r[4] and '#BNSH@' not in r[4] and '#MSHD#' not in r[4] and '#SDF#' not in r[4] and '#GLSLC@' not in r[4] and '#SNVN@' not in r[4] for r in rows)),
+                                         ('Remedy RFX', any('#RFX#' in r[4] for r in rows)),
                                         ('Retro Studios SNVN', any('#SNVN@' in r[4] for r in rows)),
                                         ('phx PMAP', any('#PMAP@' in r[4] for r in rows)), ('MSHD', any('#MSHD#' in r[4] for r in rows)), ('GLSLC', any('#GLSLC@' in r[4] for r in rows)), ('RE Engine SDF', any('#SDF#' in r[4] for r in rows)),
                                         ('MT Framework SPK', any('#MTSPK@' in r[4] for r in rows)), ('MonoGame MGFX', any('#MGFX@' in r[4] for r in rows)),
