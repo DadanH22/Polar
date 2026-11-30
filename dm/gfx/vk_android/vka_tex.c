@@ -4166,7 +4166,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     for (int k = 0; k < g_ntd; k++) {
         int id = g_tdirty[k]; g_tdflag[id] = 0;
         treg_ent *te = treg_ptr(id);
-        if (!te || id >= (int)(te->img ? g_nimg_slots : g_ntex_slots)) { VRED_ONCE("texture ID %d beyond the table", id); continue; }
+        if (!te || id >= (int)(te->img ? g_nimg_slots : g_ntex_slots)) continue;   // pool #2/#3 IDs (>= 1M) have no slot in the single 1M-entry bindless set: they're bound by direct draws (id_view), which makes them lazily, never through g_set
         uint64_t ser = 0; write_tex(id, cb, &w[nw], &ii[nw], &ser);
         if (w[nw].pImageInfo->imageView && slot_put_locked((int)w[nw].dstBinding, id, w[nw].pImageInfo->imageView, ser, 2)) nw++;   // (a slot that holds that view already: not written again)
         if (nw == BATCH) { vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL); nw = 0; }
