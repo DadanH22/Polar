@@ -104,6 +104,7 @@ typedef struct {
     int16_t frame[FRAME_MAX * 2]; int frame_n;   // the latest frame (stereo int16)
     _Atomic uint64_t frames, nonsilent, updates, renders, catchups;
     uint64_t last_r; int updated;            // the render count at the last update, once there was one
+    uint64_t last_cut_ns;                    // the last catch-up render, for the non-blocking pacing mode
     int16_t cq[CQ][FRAME_MAX * 2]; int cq_n[CQ]; _Atomic uint32_t cq_head, cq_tail;   // output queue of catch-up frames
     pthread_mutex_t cq_mu; pthread_cond_t cq_cv;   // the render thread signals each frame it takes off the queue, and each render (catch-up pacing)
     int sink_logged;
@@ -617,13 +618,20 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
     static int wait_on = -1; if (wait_on < 0) { const char *e = getenv("DM_AUDREN_WAIT"); wait_on = !e || atoi(e); }
     // The full-queue wait is separate: removing the 15 ms one makes every update render a catch-up frame (60,000 in a run), which advances the renderer's clock without playing any of it. DM_AUDREN_CQ_WAIT=<ms>, 0 to skip, keeps the two independent so a game whose presenter waits here can be paced without that storm.
     static int cq_wait_ms = -1; if (cq_wait_ms < 0) { const char *e = getenv("DM_AUDREN_CQ_WAIT"); cq_wait_ms = e ? atoi(e) : 50; }
+    // DM_AUDREN_NOBLOCK=1 replaces the 15 ms wait with a rate limit: an update that comes less than one render period after the last catch-up renders nothing and returns at once. Without the limit, a game that calls Update from its frame path is held 15 ms every stall, but removing the wait alone makes every update render a catch-up frame (60,000 in a run, all output discarded, slow-motion and silent cutscene). Here the game thread never blocks and catch-ups stay at the renderer's 200 frames/s.
+    static int noblock = -1; if (noblock < 0) { const char *e = getenv("DM_AUDREN_NOBLOCK"); noblock = e && atoi(e); }
+    if (noblock && a->updated && r == a->last_r) {
+        uint64_t t = now_ns();
+        if (t - a->last_cut_ns < 5000000) r = atomic_load(&a->renders) + 1;   // pretend the renderer advanced: skip both the wait and the catch-up below
+        else a->last_cut_ns = t;   // this update will render one catch-up frame
+    }
     // An update with nothing rendered since the one before first waits for the render thread's next frame (at most 15 ms; DM_AUDREN_WAIT=0: no wait, as before), and
     // renders a catch-up frame only when none came. The console's renderer runs by its own 5 ms timer whatever the game does, so a sound thread that wakes late and updates
     // twice in a row moves nothing there; a catch-up frame here ran the voices 5 ms ahead of the clock each time. Fire Emblem: Three Houses streams its music through a
     // voice's four 5 ms wave buffers and refills them by the clock: one update in four rendered a catch-up frame, the voice reached buffers not refilled yet, and a quarter
     // of the sounding blocks were exact copies of the block 20 ms before (crackle); Animal Crossing: New Horizons the same
     if (a->updated && r == a->last_r) {
-        if (wait_on && atomic_load(&a->cq_tail) == atomic_load(&a->cq_head)) {   // (no queued frame: the render thread renders its next one itself)
+        if (wait_on && !noblock && atomic_load(&a->cq_tail) == atomic_load(&a->cq_head)) {   // (no queued frame: the render thread renders its next one itself)
             struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 15000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
             pthread_mutex_lock(&a->cq_mu);
             dm_host_work++;   // a wait for the render thread is not a thread running on its core (see render_lock)
@@ -637,7 +645,7 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
         uint64_t c = atomic_fetch_add(&a->catchups, 1) + 1;
         if (c <= 3) LOG("audren: renderer %d: no frame rendered before update %llu, rendering a catch-up frame first (%llu so far)", ar_index(a), (unsigned long long)u, (unsigned long long)c);
         uint32_t t = atomic_load(&a->cq_tail);
-        if (cq_wait_ms > 0 && t - atomic_load(&a->cq_head) >= CQ) {   // queue full: wait for the render thread to play one (every 5 ms), so catch-up frames keep real time; at most 50 ms (an output that stopped). On a game that calls Update from its presenting thread this wait is on the frame path: Alan Wake Remastered's cutscene presenter stood here for tens of ms each second while the worker that wakes it waited here too. DM_AUDREN_CQ_WAIT=0 skips only this wait; the frame is then rendered with its output discarded, as it already is after the wait times out.
+        if (cq_wait_ms > 0 && !noblock && t - atomic_load(&a->cq_head) >= CQ) {   // queue full: wait for the render thread to play one (every 5 ms), so catch-up frames keep real time; at most 50 ms (an output that stopped). On a game that calls Update from its presenting thread this wait is on the frame path: Alan Wake Remastered's cutscene presenter stood here for tens of ms each second while the worker that wakes it waited here too. DM_AUDREN_CQ_WAIT=0 skips only this wait; the frame is then rendered with its output discarded, as it already is after the wait times out.
             struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += (long)cq_wait_ms * 1000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
             pthread_mutex_lock(&a->cq_mu);
             dm_host_work++;
