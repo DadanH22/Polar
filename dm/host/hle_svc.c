@@ -459,11 +459,18 @@ static void guest_caller(const uint64_t *r, char *buf, size_t n, uint64_t *via) 
 static void region_ask(uint64_t *r, int param) {
     (void)param;
     t_rgn_size = r[2]; guest_caller(r, t_rgn_who, sizeof t_rgn_who, &t_rgn_via);
+    // TEMPORARY diagnostic: log VammManager::AllocateAddressRegion(this, out, size) args + caller. A matching [REGION-GOT] below means success; its absence before the next ask/[00001803] means this request failed. Remove before merge.
+    mem_init();
+    LOG("[REGION-ASK] size=%#llx (%.3f GB) this=%#llx out=%#llx caller=%s via=%#llx alias=%#llx+%#llx usable_alias_after_node=%.3f GB",
+        (unsigned long long)t_rgn_size, t_rgn_size / 1073741824.0, (unsigned long long)r[0], (unsigned long long)r[1], t_rgn_who,
+        (unsigned long long)t_rgn_via, (unsigned long long)(uintptr_t)g_alias, (unsigned long long)g_alias_cap, (g_alias_cap - 0x3e00000 - 0x10000000) / 1073741824.0);
 }
 static void region_got(uint64_t *r, int param) {
     mem_init();
     uint64_t a = param >= 0 && param < 31 ? r[param] : 0, ab = (uint64_t)(uintptr_t)g_alias;
-    if (a < ab || a - ab >= g_alias_cap) return;
+    // TEMPORARY diagnostic: a stored out-pointer address = success. Remove before merge.
+    if (a < ab || a - ab >= g_alias_cap) { LOG("[REGION-GOT] !! address %#llx OUTSIDE alias %#llx+%#llx for requested size=%#llx caller=%s", (unsigned long long)a, (unsigned long long)ab, (unsigned long long)g_alias_cap, (unsigned long long)t_rgn_size, t_rgn_who); return; }
+    LOG("[REGION-GOT] addr=%#llx alias+%#llx requested size=%#llx (%.3f GB) caller=%s", (unsigned long long)a, (unsigned long long)(a - ab), (unsigned long long)t_rgn_size, t_rgn_size / 1073741824.0, t_rgn_who);
     pthread_mutex_lock(&g_rgn_lock);
     if (g_nrgn == g_rgn_cap) {
         region_t *t = realloc(g_rgn, sizeof *t * (size_t)(g_rgn_cap ? 2 * g_rgn_cap : 256));
