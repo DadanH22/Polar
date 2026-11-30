@@ -19,7 +19,7 @@ shader_versions	v196608
 
 # ---- Files ----
 # subsdk0 is NintendoSDK_movie; the host supplies its imported entry points.
-modules	main sdk
+modules	main subsdk0 sdk
 romfs_marker	scene
 zip_store	.metallib
 
