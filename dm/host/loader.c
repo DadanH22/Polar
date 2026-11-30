@@ -435,6 +435,8 @@ static void relocate(module_t *m) {
             uint64_t v = bind_sym(m, s, &other, &weak0);
             if (other && nint++ < 8) LOG("%s: %s bound to an earlier module's definition (%s)", m->name, m->strtab + s->st_name, module_of((void *)v) ? module_of((void *)v)->name : "?");
             if (weak0 && nweak0++ < 8) LOG("%s: undefined weak %s bound to 0", m->name, m->strtab + s->st_name);
+            if (getenv("DM_WAIT_TRACE") && (r->r_offset == 0x919198 || r->r_offset == 0x9191a0))
+                LOG("[got] %s+%#llx -> %#llx %s", m->name, (unsigned long long)r->r_offset, (unsigned long long)v, m->strtab + s->st_name);
             if (type == R_AARCH64_JUMP_SLOT) { *where = v; cnt[2]++; }
             else { *where = v + r->r_addend; cnt[1]++; }       // ABS64 / GLOB_DAT
         }
