@@ -480,7 +480,7 @@ static void ctx_fill(const thr_t *t, hz_ctx_t *o) {   // holding G, t is stopped
 // DM_HITCH_DUMP=<ms>[:<s>] (diagnostic): when no frame has been presented for <ms>, from <s> seconds after the start on, log every guest thread once per stall: priority, core and
 // mask, what it waits on, its last SVC and call site, and where it is (pc, lr and the frame-pointer chain: up to 8 guest frames, the host frames above them; x0-x2 and x19-x25
 // when it runs guest code), read with the thread suspended for a moment. At most 24 stalls per run. It found Breath of the Wild's job queue poll (patch_nso.py "Spin waits")
-_Atomic uint64_t dm_present_ns;   // nvn_mtl.m present_enqueue (every graphics API): when the last present was made (host monotonic ns)
+_Atomic uint64_t dm_present_ns;   // nvnQueuePresentTexture (hle_nvn.c, common to Metal / Vulkan / GL): when the last present was made (host monotonic ns)
 typedef struct {   // what one dump line needs, copied under G so that a thread that exits meanwhile is not read
     uint32_t handle, svc; int prio, core, rs, sleeping, host_work, wkind;
     uint64_t mask, waddr, wkey, lr;
@@ -1038,7 +1038,16 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         pthread_attr_destroy(&a);
         // pthread_create writes its output without G; publish that value and the registry link together.
         pthread_mutex_lock(&G); t->pt = pt; t->all = g_all; g_all = t; pthread_mutex_unlock(&G);
-        if (g_flag.thr) LOG("CreateThread h=%#x entry=%#llx arg=%#llx sp=%#llx prio=%d core=%d", t->handle, t->entry, t->arg, t->stack_top, t->prio, t->core);
+        if (g_flag.thr) {
+            LOG("CreateThread h=%#x entry=%#llx arg=%#llx sp=%#llx prio=%d core=%d", t->handle, t->entry, t->arg, t->stack_top, t->prio, t->core);
+            // The SDK hands every guest thread the same trampoline; the function it actually runs is in the argument block, which the guest fills in at runtime. Dump the first 64 bytes so the worker can be mapped to a module offset even when that block lives in bss and is not in the NSO.
+            uint64_t aw[8];
+            if (t->arg >= 0x1000 && !plat_mem_read(t->arg, aw, sizeof aw)) {
+                char ax[8 * 19 + 1]; size_t q = 0;
+                for (int i = 0; i < 8; i++) q += (size_t)snprintf(ax + q, sizeof ax - q, "%s%#llx", i ? " " : "", (unsigned long long)aw[i]);
+                LOG("  CreateThread h=%#x arg[%#llx]: %s", t->handle, (unsigned long long)t->arg, ax);
+            }
+        }
         regs[0] = 0; regs[1] = t->handle; return 1;
     }
     case 0x09: {  // StartThread(w0)

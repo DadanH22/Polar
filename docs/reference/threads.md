@@ -267,3 +267,19 @@ The yield back-off (`DM_YIELD_BACKOFF`) and the rewriter's spin waits (`patch_ns
 - **Note:** on Horizon too this order comes from the time a request takes, not from a guarantee; the 200 µs is a model of that, so a starter stopped by the host for longer than that at this exact point would lose the race as before. Only file system calls are service requests here so far; another HLE that stands for a blocking request would call the same function when a game shows it needs that. Waking (not starting) a thread gets the release but no wait, so a reading thread woken for every request does not pay 200 µs each time.
 - **Check:** `make -C dm/host/tests GAME=<id> preempt` (`service_request_start`): with no request the starter is held to the worker's end and the flag stays set, as the game saw it; with one or two, in both scheduling modes, the worker sees the flag and clears it. On the game: a save, reopening the screen, loading and saving again, twelve overwrites in a row, a restart.
 - **Found on:** [Digimon Story Cyber Sleuth: Complete Edition](../../dm/games/010014E00DB56000/README.md#saves) ([issue #769](https://github.com/seedds/nxnative/issues/769)).
+
+### The guest entry is in the SDK trampoline's argument block
+
+- **Symptom:** with `DM_THR=1` every `CreateThread` reports the same generic entry (`sdk+0x37df80`), so a worker that holds up the game's presenting thread cannot be named from the log. Alan Wake Remastered's cutscenes had one such handle (`0x1012`) waking a condvar the presenter waited on for 205 ms at a time ([note](../../dm/games/0100623017A58000/README.md#found-on-this-game)).
+- **Cause:** the SDK hands every guest thread the same C trampoline; the function it actually runs is passed in a runtime argument block in bss. There is no static reference to that block in the NSO, and the `Thread_0x...` name the game gives the thread holds a different pointer on each run (it mapped to `main+0x7e98e0` in one and the middle of `main+0x6e38e0` in another), so it is not a function address either.
+- **Fix:** `DM_THR=1` now also dumps the first 64 bytes of the `CreateThread` argument (`hle_thread.c`), which is general and does not read a game-specific address. The worker's entry can then be mapped to a module offset on that run.
+- **Found on:** [Alan Wake Remastered](../../dm/games/0100623017A58000/README.md#found-on-this-game).
+- **Check:** one short run with `DM_THR=1` during the cutscene; the new `CreateThread h=… arg[…]` line is read against the module bases logged at boot.
+
+### The stall dump had no present clock on Android
+
+- **Symptom:** `DM_HITCH_DUMP=120` printed its "guest threads are logged when no frame is presented" line but never produced a dump, even with present intervals over 300 ms (Alan Wake Remastered's cutscenes).
+- **Cause:** `dm_present_ns`, the clock the stall detector reads, was stored only in `nvn_mtl.m`'s Metal `present_enqueue`. The Android Vulkan replay uses a different present path, so the atomic stayed zero and `hitch_main` skipped every sample (`if (!p …) continue`). The switch was active but blind, not free of stalls.
+- **Fix:** store the clock in `nvnQueuePresentTexture` (`hle_nvn.c`), the one present call common to Metal, Vulkan and GL. The Metal store remains for external-texture presents that bypass the HLE; writing the same value twice is harmless.
+- **Found on:** [Alan Wake Remastered](../../dm/games/0100623017A58000/README.md#found-on-this-game).
+- **Check:** a run with `DM_HITCH_DUMP=120` now prints per-thread wait kind, last SVC, pc/lr chain and registers whenever a present interval passes the threshold; the stalls themselves are still being investigated.

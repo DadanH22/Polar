@@ -2558,6 +2558,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     }
     gfx_enter();
     uint64_t t0 = now_ns();
+    // DM_HITCH_DUMP's last-present clock. This HLE call is the one path shared by Metal, Vulkan (Android) and GL; nvn_mtl.m's present_enqueue is Metal-only, so without this store Android's stall detector never saw a present and dumped nothing.
+    extern _Atomic uint64_t dm_present_ns;
+    atomic_store(&dm_present_ns, t0);
     if (idx >= 0 && idx < o->ntex && idx < 4) {   // enqueue only, return immediately
         const tex_t *t = CTX(o->tex[idx]); int lc[4]; const int *crop = present_crop(o->crop, (int)t->d.width, (int)t->d.height, lc);
         nvn_cap_present(t, crop);   // DM_NVN_CAPTURE (nvn_capture.inc)

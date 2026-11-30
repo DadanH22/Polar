@@ -29,6 +29,7 @@ Nothing was extracted from the `.nup`: `dm/tools/nup.py` listed its packages, `n
 
 - **Remedy RFX shader archives**: first game with this container; the reader in `shader_split.py` is general ([shaders.md](../../../docs/reference/shaders.md#remedy-rfx-shader-archives)).
 - **Missing ground / terrain, `NVN_FORMAT_BGR5A1` (`0x97`) with no Vulkan format**: the first phone run reached 30 fps (19.8 median, 8,340 frames) on a realme RMX3371 / Adreno 650 with Turnip v27, but the 2,432² terrain textures had no image or view. `vka_tex.c` now maps the BGR 16-bit family to their Vulkan equivalents ([rendering.md](../../../docs/reference/rendering.md#the-bgr-16-bit-packed-formats-nvn_format_bgr5a1-0x97-have-no-vulkan-format-on-the-replay-android)); a retest is open.
+- **Cutscenes held at ~19–20 fps with periodic stutter**: not the GPU (~2 ms), replay, file I/O, yield back-off or core handoff (`DM_YIELD_BACKOFF=0` and `DM_PREEMPT=1` made no difference). The presenting thread waits on a condvar woken by a guest worker (`0x1012`) for ~205 ms at a time, in a ~1.005 s cycle, with ~68 ms and ~88 ms per stall outside every longframe counter. `DM_HITCH_DUMP` had never worked on Android ([threads.md](../../../docs/reference/threads.md#the-stall-dump-had-no-present-clock-on-android)); with that fixed, a dump run is needed to name the blocked path. The SDK trampoline's argument block is now dumped under `DM_THR=1` ([threads.md](../../../docs/reference/threads.md#the-guest-entry-is-in-the-sdk-trampolines-argument-block)). Open.
 
 ## Status
 
