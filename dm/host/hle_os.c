@@ -169,6 +169,12 @@ HLE_FORCE("getenv", "the game profile's game_env answers its names; the SDK's ow
     if (!orig && !(orig = guest_sym("getenv"))) return NULL;
     return orig(name);
 }
+// Host-side access to the profile's game_env (KEY=VALUE from game.tsv / DM_GAME_ENV): host code that calls raw getenv would miss entries the guest's hooked getenv would see.
+const char *hle_game_env_get(const char *name) {
+    size_t n = name ? strlen(name) : 0;
+    for (const char *const *p = game_env(); n && *p; p++) if (!strncmp(*p, name, n) && (*p)[n] == '=') return (char *)*p + n + 1;
+    return NULL;
+}
 
 // ---------- nn::mem::StandardAllocator::Allocate(size): Vanillaware's large blocks aligned to 64 KB (profile key alloc_big_align) ----------
 // 13 Sentinels 1.10's own malloc (main 4b632573…, main+0x310550) is StandardAllocator::Allocate(size). It gets the storage of a GPU memory pool from malloc rounded only to 4 KB (main+0x3073b8),

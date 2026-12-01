@@ -207,7 +207,7 @@ static void dynamic_resolution_tick(void) {
         for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main"))
             for (int k = 0; k < (int)(sizeof k_nier_dr / sizeof *k_nier_dr); k++) if (!strcmp(g_mod[i].build_id, k_nier_dr[k].build)) { base = g_mod[i].base; row = k; }
         if (!base) return;
-        const char *e=getenv("DM_DYNAMIC_RESOLUTION");
+        const char *e=hle_game_env_get("DM_DYNAMIC_RESOLUTION");
         if (e && strcmp(e,"0") && strcmp(e,"1")) LOG("[RED] DM_DYNAMIC_RESOLUTION=%s: must be 0 or 1; keeping full resolution",e);
         dynamic=e && !strcmp(e,"1");
         if (dynamic) {
