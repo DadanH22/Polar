@@ -481,8 +481,9 @@ static void safe_fdiv(uint64_t key, uint32_t **w, size_t *nb) {
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("shader %016llx: scalar divides guarded against a zero divisor (DM_VK_SAFE_FDIV)", (unsigned long long)key);
     free(*w); *w = o; *nb = on * sizeof **w;
 }
-// GLSL.std.450 FMin/FMax/FClamp -> NMin/NMax/NClamp (Maxwell FMNMX NaN-killing), plus Sqrt/Log2 guards.
-// DM_VK_SAFE_FLOAT bitmask: 1=safe_fminmax only, 2=sanitize_outputs only, 3=both (default).
+// GLSL.std.450 Sqrt/Log2 guards: insert NMax(x,guard) before Sqrt/Log2 to prevent NaN generation
+// from degenerate inputs. DM_VK_SAFE_FLOAT bitmask: 1=safe_fminmax (Sqrt/Log2 guards) only,
+// 2=sanitize_outputs only, 3=both (default).
 static void safe_fminmax(uint64_t key, uint32_t **w, size_t *nb) {
     if (!((int)VKA_ENV("DM_VK_SAFE_FLOAT", 3) & 1)) return;
     size_t on = 0; int ch = 0; char e[256] = "";
@@ -491,11 +492,11 @@ static void safe_fminmax(uint64_t key, uint32_t **w, size_t *nb) {
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("shader %016llx: FMin/FMax/FClamp made NaN-killing, Sqrt/Log2 guarded (DM_VK_SAFE_FLOAT)", (unsigned long long)key);
     free(*w); *w = o; *nb = on * sizeof **w;
 }
-// Sanitize fragment colour/depth outputs: NaN->0.0, clamp to [-65024,+65024] so B10G11R11 cannot overflow to Inf.
+// Sanitize fragment/compute colour/depth outputs and image writes: NaN->0.0, clamp to [-64512,+64512] so B10G11R11 cannot overflow to Inf.
 // DM_VK_SAFE_FLOAT bitmask: 1=safe_fminmax only, 2=sanitize_outputs only, 3=both (default).
 static void sanitize_outputs(uint64_t key, int stage, uint32_t **w, size_t *nb) {
     if (!((int)VKA_ENV("DM_VK_SAFE_FLOAT", 3) & 2)) return;
-    if (stage != DMSH_VK_STAGE_FS) return;
+    if (stage != DMSH_VK_STAGE_FS && stage != DMSH_VK_STAGE_CS) return;
     size_t on = 0; int ch = 0; char e[256] = "";
     uint32_t *o = vka_spv_sanitize_outputs(*w, *nb / sizeof **w, &on, &ch, e, sizeof e);
     if (!o) { if (e[0]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx: outputs not sanitized: %s", (unsigned long long)key, e); } return; }
