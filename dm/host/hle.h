@@ -62,6 +62,7 @@ void dm_focus_set(int st);
 // report the applet could not start (RES_FAIL cuts): those never had an applet open
 void dm_applet_enter(const char *name);
 void dm_applet_leave(void);
+void hle_game_env_init(void);                     // apply profile's game_env (game.tsv game_env / DM_GAME_ENV) to host env without overriding user env, before preload/boot precompile
 const char *hle_game_env_get(const char *name);   // profile's game_env (game.tsv game_env / DM_GAME_ENV), for host code that can't use the hooked getenv
 // DM_ONLINE=1: the network services report an internet connection (nifm: available, an address; the network clock task and the network clock: the user clock's time). Nothing reaches
 // a network: every socket call still fails. A game that shows an event only when it believes it is online (Pokopia: Apples to Applin) then starts it. Read once per translation unit

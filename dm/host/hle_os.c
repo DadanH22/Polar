@@ -150,18 +150,29 @@ HLE_FORCE("_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm", "csrng serv
 // ---------- getenv: the game profile's game_env ----------
 // Horizon gives a program no environment, and the SDK's C library starts with an empty environ. Runtimes that take their settings from the environment then run on defaults sized for the
 // Switch's 64 GB alias region: Absolum's .NET GC (NativeAOT) reserves 5 × its heap limit as its region range, 3.75 GB, unless DOTNET_GCRegionRange says otherwise.
-// The profile's game_env (KEY=VALUE, separated by spaces; DM_GAME_ENV overrides it, also from Documents/env.txt) answers getenv for those names; any other name goes to the SDK's own getenv
+// The profile's game_env (KEY=VALUE, separated by spaces; DM_GAME_ENV overrides it, also from Documents/env.txt) answers getenv for those names and seeds host env (overwrite=0) so VKA_ENV sees it during boot precompile; any other name goes to the SDK's own getenv
 static const char **g_env_kv;   // "KEY=VALUE" strings, NULL-terminated
 static void game_env_init(void) {
     const char *e = getenv("DM_GAME_ENV"); if (!e) e = DM_GAME_ENV;
     int n = 0; for (const char *p = e; *p; p++) n += *p == '=';
     if (!(g_env_kv = calloc((size_t)n + 1, sizeof *g_env_kv))) die("game_env allocation failed");
-    char *s = strdup(e); int k = 0;
-    for (char *t = strtok(s, " "); t && k < n; t = strtok(NULL, " ")) if (strchr(t, '=')) g_env_kv[k++] = t;
+    char *s = strdup(e), *save = NULL; if (!s) die("game_env allocation failed");
+    int k = 0;
+    for (char *t = strtok_r(s, " ", &save); t && k < n; t = strtok_r(NULL, " ", &save)) {
+        char *eq = strchr(t, '=');
+        if (!eq || eq == t) continue;
+        g_env_kv[k++] = t;
+        size_t kl = (size_t)(eq - t);
+        if (kl < 128) {
+            char key[128]; memcpy(key, t, kl); key[kl] = 0;
+            setenv(key, eq + 1, 0);   // host env (e.g. VKA_ENV) sees game_env defaults unless overridden by user/launcher
+        }
+    }
     if (k) LOG("game environment (%s): %s", getenv("DM_GAME_ENV") ? "DM_GAME_ENV" : "game profile game_env", e);
     else free(s);   // no accepted entry points into the copy
 }
 static const char *const *game_env(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, game_env_init); return g_env_kv; }
+void hle_game_env_init(void) { (void)game_env(); }
 HLE_FORCE("getenv", "the game profile's game_env answers its names; the SDK's own getenv (an empty environ on Horizon) the rest", char *, g_getenv, const char *name) {
     static char *(*orig)(const char *);
     size_t n = name ? strlen(name) : 0;

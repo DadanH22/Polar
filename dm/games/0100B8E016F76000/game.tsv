@@ -45,7 +45,8 @@ tex_dirty_upload	on
 
 # Dynamic resolution and attachment feedback loops are required together to clear the in-game corruption (title screen, 3D map menu):
 # the native 70–100% scale controller and Turnip's feedback-loop dynamic state both default off.
-game_env	DM_DYNAMIC_RESOLUTION=1
+# DM_VK_SAFE_FLOAT=3 guards Sqrt/Log2 inputs and sanitizes fragment/compute outputs (NaN->0, clamp [-64512,+64512]) against B10G11R11 Inf/NaN bloom artifacts.
+game_env	DM_DYNAMIC_RESOLUTION=1 DM_VK_SAFE_FLOAT=3
 
 # ---- Shader split ----
 shader_groups	/Enlighten/=enlighten /movie/=movie /sound/=sound /movie_logo/=movielogo
