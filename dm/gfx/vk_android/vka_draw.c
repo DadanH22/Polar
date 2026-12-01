@@ -731,11 +731,30 @@ static int g_zdir, g_zlog_pass; static uint32_t g_zlog_n, g_zpart_d;
 // draw in it (`rt log draw`: shaders, primitive, counts, indirect, raster / depth / stencil state, colour masks, blend, alpha test, viewport, scissor); draws a render
 // condition skips into targets of that size (`rt log draw … skipped by a render condition`, vka_exec.c) and draws that end early (empty scissor, both faces culled). To
 // see why a small pass (Ocarina of Time's 213x120 light-volume tiles) leaves its target as cleared. DM_VK_RT_LOG_LINES (live, default 400): lines in a run, only logged ones count
-static uint32_t g_rtl_gen = UINT32_MAX, g_rtl_w, g_rtl_h, g_rtl_d; static int g_rtl_pass; static _Atomic int g_rtl_lines;
-static int rtl_size(uint32_t w, uint32_t h) {
+static uint32_t g_rtl_gen = UINT32_MAX, g_rtl_w, g_rtl_h, g_rtl_d, g_rtl_per_pass, g_rtl_skipped; static int g_rtl_pass, g_rtl_all; static uint64_t g_rtl_from, g_rtl_frames; static _Atomic int g_rtl_lines;
+static void rtl_refresh(void) {
     uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_relaxed);
-    if (g != g_rtl_gen) { g_rtl_gen = g; g_rtl_w = g_rtl_h = 0; char b[64]; unsigned a, c; if (vka_env_str("DM_VK_RT_LOG", b, sizeof b) && sscanf(b, "%ux%u", &a, &c) == 2) { g_rtl_w = a; g_rtl_h = c; } }
-    return g_rtl_w && w == g_rtl_w && h == g_rtl_h;
+    if (g == g_rtl_gen) return;
+    g_rtl_gen = g; g_rtl_w = g_rtl_h = 0; g_rtl_all = 0;
+    char b[64]; unsigned a, c;
+    if (vka_env_str("DM_VK_RT_LOG", b, sizeof b)) {
+        if (!strcmp(b, "all")) g_rtl_all = 1;
+        else if (sscanf(b, "%ux%u", &a, &c) == 2) { g_rtl_w = a; g_rtl_h = c; }
+    }
+    int rf = VKA_ENV("DM_VK_RT_LOG_FROM", 0), rn = VKA_ENV("DM_VK_RT_LOG_FRAMES", 0), rp = VKA_ENV("DM_VK_RT_LOG_PER_PASS", 0);
+    g_rtl_from = rf > 0 ? (uint64_t)rf : 0;
+    g_rtl_frames = rn > 0 ? (uint64_t)rn : 0;
+    g_rtl_per_pass = rp > 0 ? (uint32_t)rp : 0;
+}
+static int rtl_frame_ok(void) {
+    rtl_refresh();
+    if (!g_rtl_all && !g_rtl_w) return 0;
+    uint64_t vka_frame(void); uint64_t fr = vka_frame();
+    return fr >= g_rtl_from && (!g_rtl_frames || fr < g_rtl_from + g_rtl_frames);
+}
+static int rtl_size(uint32_t w, uint32_t h) {
+    if (!rtl_frame_ok()) return 0;
+    return g_rtl_all || (w == g_rtl_w && h == g_rtl_h);
 }
 static int rtl_room(void) { int lim = VKA_ENV("DM_VK_RT_LOG_LINES", 400), n = atomic_load(&g_rtl_lines); while (n < lim) if (atomic_compare_exchange_weak(&g_rtl_lines, &n, n + 1)) return 1; return 0; }
 static uint64_t key_of(const prog_t *p, int st) { vka_progsh ps; return p && vka_prog_shaders(p, &ps) && ps.sh[st] ? ps.sh[st]->key : 0; }   // DM_VK_RT_LOG
@@ -764,6 +783,8 @@ void vka_rp_end(void) {
     if (PC.n) pc_flush();
     if (!R.on) return;
     if (g_zlog_pass && zlog_room()) VLOG("zlog pass %llu end", (unsigned long long)vka_n_rp);
+    if (g_rtl_pass && g_rtl_skipped && rtl_room()) VLOG("rt log pass %llu: ... (+%u more draws)", (unsigned long long)vka_n_rp, g_rtl_skipped);
+    g_rtl_pass = 0; g_rtl_skipped = 0;
     g_zlog_pass = 0;
     vka_oq_pass_end();   // an occlusion query active in the pass ends inside it
     if (R.classic) vk.vkCmdEndRenderPass(g_cb); else vk.vkCmdEndRendering(g_cb);
@@ -1078,7 +1099,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
     R.on = 1; vka_n_rp++; if (g_dyn_filter == 2) vka_dyn_invalidate();   // DM_VK_DYN_FILTER=2: the dynamic state set again at each pass (bisect)
     g_zdir = 0;
     if (dp) { g_zs.npb++; if (dp->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) g_zs.nlc++; for (int k = 0; k < nlate; k++) if (late[k]->asp & VK_IMAGE_ASPECT_DEPTH_BIT) g_zs.ncl++; }
-    g_rtl_pass = rtl_size(w, h); g_rtl_d = 0;
+    g_rtl_pass = rtl_size(w, h); g_rtl_d = 0; g_rtl_skipped = 0;
     if (g_rtl_pass && rtl_room()) {   // DM_VK_RT_LOG: the pass's targets
         char b[600]; size_t bn = 0;
         for (int i = 0; i < n && bn < sizeof b; i++) if (ca[i].imageView) {
@@ -1939,7 +1960,7 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
                 if (tid && vka_tex_id_is_buffer(tid)) {   // a buffer texture read as an image: its copy (vka_tbuf.c, made in make_images); as a storage image, not done
                     if (!storage) {
                         v = vka_tbuf_image_view(tid, r[i].dim);
-                        if (!v && VKA_ENV("DM_VK_TBUF", 1)) {
+                        if (!v && VKA_ENV("DM_VK_TBUF", 1) && !((r[i].flags & VKA_RF_C2A) && (r[i].dim & DMSH_VK_DIM_MASK) == 3)) {
                             static uint64_t tb_seen[16]; static int tb_n;
                             uint64_t h = (sh->key * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)r[i].binding << 48) ^ ((uint64_t)(uint32_t)tid << 16) ^ (uint64_t)r[i].dim;
                             int dup = 0; for (int q = 0; q < tb_n; q++) if (tb_seen[q] == h) { dup = 1; break; }
@@ -3621,14 +3642,18 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         }
     }
     DY.valid = 1;
-    if (g_rtl_pass && rtl_room()) {   // DM_VK_RT_LOG: the draw's state
-        char cm[200]; size_t cn = 0;
+    if (g_rtl_pass && g_rtl_per_pass && g_rtl_d >= g_rtl_per_pass) { g_rtl_skipped++; }
+    else if (g_rtl_pass && rtl_room()) {   // DM_VK_RT_LOG: the draw's state
+        char cm[200], stbuf[160] = ""; size_t cn = 0;
         for (uint32_t i = 0; i < R.ncolor && cn < sizeof cm; i++) if (R.cf[i]) cn += (size_t)snprintf(cm + cn, sizeof cm - cn, " c%u mask %x out %x blend %d(%d,%d,%d/%d,%d,%d)", i, k.att[i].mask,
                                                                                           fs ? fs->fcomp[i] : 0, k.att[i].en, k.att[i].src, k.att[i].dst, k.att[i].op, k.att[i].srca, k.att[i].dsta, k.att[i].opa);
+        if (DY.stt) snprintf(stbuf, sizeof stbuf, " stF(op=%u ref=%#x cm=%#x wm=%#x fpz=%u/%u/%u) stB(op=%u ref=%#x cm=%#x wm=%#x fpz=%u/%u/%u)",
+                             DY.sop[3], DY.smask[4], DY.smask[0], DY.smask[2], DY.sop[0], DY.sop[1], DY.sop[2],
+                             DY.sop[7], DY.smask[5], DY.smask[1], DY.smask[3], DY.sop[4], DY.sop[5], DY.sop[6]);
         int32_t cnt = dw ? dw->count : di->count, ins = dw ? dw->instances : di->instances;
-        VLOG("rt log draw %u: %s %016llx fragment %016llx prim %d count %d instances %d indirect %#llx; cull %u (NVN %d) front %u (NVN %d) depth test %u write %u op %u clamp %u stencil %u discard %u "
+        VLOG("rt log draw %u: %s %016llx fragment %016llx prim %d count %d instances %d indirect %#llx; cull %u (NVN %d) front %u (NVN %d) depth test %u write %u op %u clamp %u stencil %u%s discard %u "
              "alpha func %u; vp %g,%g %gx%g %g-%g sc %d,%d %ux%u;%s", g_rtl_d++, mesh ? "mesh" : "vertex", (unsigned long long)(mesh ? (sh[7] ? sh[7]->key : 0) : sh[0] ? sh[0]->key : 0),
-             (unsigned long long)(sh[1] ? sh[1]->key : 0), prim, cnt, ins, (unsigned long long)ind, DY.cull, d->poly.cull, DY.ff, d->poly.front, DY.dt, DY.dw, DY.dc, k.depth_clamp, DY.stt, DY.rd,
+             (unsigned long long)(sh[1] ? sh[1]->key : 0), prim, cnt, ins, (unsigned long long)ind, DY.cull, d->poly.cull, DY.ff, d->poly.front, DY.dt, DY.dw, DY.dc, k.depth_clamp, DY.stt, stbuf, DY.rd,
              k.alpha_func, DY.vp.x, DY.vp.y, DY.vp.width, DY.vp.height, DY.vp.minDepth, DY.vp.maxDepth, DY.sc.offset.x, DY.sc.offset.y, DY.sc.extent.width, DY.sc.extent.height, cm);
         // Attribute 0 (the position, as these volume boxes use it): format, stream, and for a direct draw of 16- or 32-bit floats the extent of the vertices of its first 256 vertices / indices
         if (!mesh && d->nattr > 0 && rtl_room()) {
@@ -4267,6 +4292,8 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     for (const char *p = sks; !skip && p && *p;) { char *e; unsigned long long k = strtoull(p, &e, 16); if (e == p) break; skip = k == sh[5]->key; p = *e == ',' ? e + 1 : e; }
     if (lg) VLOG("dispatch %llu: %016llx groups %d,%d,%d%s local %u,%u,%u shared %u flags %#x%s", di, (unsigned long long)sh[5]->key, dp->x, dp->y, dp->z, dp->ind ? " (indirect)" : "",
                  sh[5]->e->local[0], sh[5]->e->local[1], sh[5]->e->local[2], sh[5]->e->shared, sh[5]->e->flags, skip ? " SKIPPED" : "");
+    if (rtl_frame_ok() && rtl_room()) VLOG("rt log dispatch (f%llu): %016llx groups %d,%d,%d%s vp_ssbo %#llx%s", (unsigned long long)fr, (unsigned long long)sh[5]->key, dp->x, dp->y, dp->z,
+                                           dp->ind ? " (indirect)" : "", (unsigned long long)g_vp_cs_active, skip ? " SKIPPED" : "");
     if (skip) { vka_barrier(g_cb); g_dispatches++; return; }
     if (vka_gp_active) vka_gp_note('c', sh[5]->key, 0, dp->ind ? 0 : (uint64_t)(dp->x > 0 ? dp->x : 0) * (uint64_t)(dp->y > 0 ? dp->y : 0) * (uint64_t)(dp->z > 0 ? dp->z : 0));
     vka_rw_pre(g_cb);   // DM_VK_RANGE_WATCH
