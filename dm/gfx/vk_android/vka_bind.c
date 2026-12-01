@@ -86,6 +86,7 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                         : b->kind == DMSH_VK_KIND_TEX_C2A ? tex_id(s, vka_c2_handle(s, st, b->off + 8u * k))
                         : noslot ? 0 : tex_id(s, vka_tex_slot(s, st, (unsigned)reg));
                 int sid = b->skind ? samp_of(s, st, b, k, rd, ctx) : 0;
+                if (b->kind == DMSH_VK_KIND_TEX_C2A) r.flags |= VKA_RF_C2A;
                 if (tid) { r.what = VKA_R_TEX; r.tid = tid; r.sid = sid; }
                 break; }
             case DMSH_VK_KIND_TBUF: {

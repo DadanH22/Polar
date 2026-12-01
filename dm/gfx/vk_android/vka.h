@@ -265,6 +265,8 @@ int vka_read(uint64_t addr, void *out, size_t len);   // 1 = [addr, addr + len) 
 uint64_t vka_canon(uint64_t addr);                    // resolves a mapped virtual pool address to its physical guest address, else returns addr
 int vka_mem_release(uintptr_t lo, uintptr_t hi);    // the host gives [lo, hi) back: segments there are given back first; 0 = the host releases the range itself
 uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // bytes from addr (at most len) in the segment that holds addr, 0 = none
+int vka_addr_next(uint64_t cur, uint64_t end, uint64_t *run_lo, uint64_t *run_len, VkBuffer *buf, VkDeviceSize *off);   // next placed (physical or virtual-aliased) run in [cur, end); 0 = none
+void vka_tbuf_vmap(uint64_t addr, uint64_t n, int unmap);   // vka_tbuf.c: virtual pool map/unmap overlapping a cached buffer-texture image
 extern _Atomic uint32_t vka_seg_gen;   // vka_mem.c: bumped when a segment's buffer is destroyed (views over segment buffers are made again)
 void vka_mem_join_due(void);   // the replay thread at a submission's start: joins the parts of pools placed by parts that a range given to the GPU lies across (vka_mem.c)
 int vka_pool_bda(uint64_t addr, VkDeviceAddress *bda);   // the device address of a pool byte (the table the binding side reads)
@@ -504,6 +506,7 @@ typedef struct vka_shader {
     uint64_t chash;                     // its library entry's hash (vka_shlib_entry_hash), for the pipeline cache's stamp (vka_pso.c); 0 = not in the library
     struct vka_shader *mono_peer;       // un-remapped peer shader (no 4-set opDecorate DescriptorSet remap) for 1-set monolithic pipelines
     uint8_t is_mono;
+    uint8_t dual_fail;                  // 1 when runtime vka_spv_dual_src() failed for this shader (do not retry every draw)
 } vka_shader;
 // An instanced variant's key (vka_draw.c's instanced runs): its base shader's key XOR this. It is no key of the shader library, and the variant depends on the uniform
 // binding it was made for, which a pipeline key does not record: the prewarm list records the base key and the binding instead (pwrec.inst)

@@ -911,19 +911,77 @@ uint64_t vka_canon(uint64_t addr) {
     return r;
 }
 
-// Diagnostics (DM_VK_NANSCAN): the segment holding addr and its neighbours
+// Diagnostics (DM_VK_NANSCAN): the segment holding addr and its neighbours (plus virtual-pool mappings when present)
 void vka_mem_describe(uint64_t addr, char *out, size_t n) {
     pthread_rwlock_rdlock(&g_rw);
     int i = sg_find((uintptr_t)addr); size_t o = 0;
     o += (size_t)snprintf(out + o, n - o, "%d segments; ", g_nsg);
     for (int k = i - 1; k <= i + 1 && o < n; k++) if (k >= 0 && k < g_nsg)
         o += (size_t)snprintf(out + o, n - o, "%s[%#lx-%#lx refs %d mem %#llx] ", k == i ? "*" : "", (unsigned long)g_sg[k].lo, (unsigned long)g_sg[k].hi, g_sg[k].refs, (unsigned long long)(uintptr_t)g_sg[k].mem);
+    if (g_nvm > 0 && o < n) {
+        int vi = vm_find((uintptr_t)addr);
+        o += (size_t)snprintf(out + o, n - o, "; %d vmaps; ", g_nvm);
+        for (int k = vi - 1; k <= vi + 1 && o < n; k++) if (k >= 0 && k < g_nvm) {
+            int hit = k == vi && addr >= g_vm[k].vlo && addr < g_vm[k].vhi;
+            o += (size_t)snprintf(out + o, n - o, "%s[%#lx-%#lx->%#lx] ", hit ? "*" : "", (unsigned long)g_vm[k].vlo, (unsigned long)g_vm[k].vhi, (unsigned long)g_vm[k].plo);
+        }
+    }
     pthread_rwlock_unlock(&g_rw);
 }
 uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     vseg_t tmp; const vseg_t *g = lookup((uintptr_t)addr, &tmp); uint64_t n = 0;
     if (g) { n = g->hi - addr; if (n > len) n = len; *buf = g->buf; *off = g->boff + (addr - g->lo); }
     return n;
+}
+int vka_addr_next(uint64_t cur, uint64_t end, uint64_t *run_lo, uint64_t *run_len, VkBuffer *buf, VkDeviceSize *off) {
+    if (cur >= end) return 0;
+    pthread_rwlock_rdlock(&g_rw);
+    int have_p = 0, have_v = 0;
+    uint64_t plo = 0, phi = 0, vlo = 0, vhi = 0;
+    VkBuffer pbuf = VK_NULL_HANDLE, vbuf = VK_NULL_HANDLE;
+    VkDeviceSize poff = 0, voff = 0;
+    int i = sg_find((uintptr_t)cur);
+    if (i < 0 || g_sg[i].hi <= cur) i++;
+    if (i < g_nsg && g_sg[i].lo < end) {
+        plo = cur > g_sg[i].lo ? cur : g_sg[i].lo;
+        phi = end < g_sg[i].hi ? end : g_sg[i].hi;
+        pbuf = g_sg[i].buf;
+        poff = (VkDeviceSize)(plo - g_sg[i].lo);
+        have_p = phi > plo;
+    }
+    if (atomic_load_explicit(&g_nvm_a, memory_order_relaxed)) {
+        int vi = vm_find((uintptr_t)cur);
+        if (vi < 0 || g_vm[vi].vhi <= cur) vi++;
+        for (; vi < g_nvm && g_vm[vi].vlo < end; vi++) {
+            uint64_t a = cur > g_vm[vi].vlo ? cur : g_vm[vi].vlo;
+            uint64_t b = end < g_vm[vi].vhi ? end : g_vm[vi].vhi;
+            if (b <= a) continue;
+            uintptr_t pa = g_vm[vi].plo + (uintptr_t)(a - g_vm[vi].vlo);
+            uintptr_t pb = g_vm[vi].plo + (uintptr_t)(b - g_vm[vi].vlo);
+            int pi = sg_find(pa);
+            if (pi < 0 || g_sg[pi].hi <= pa) pi++;
+            if (pi < g_nsg && g_sg[pi].lo < pb) {
+                uintptr_t p0 = pa > g_sg[pi].lo ? pa : g_sg[pi].lo;
+                uintptr_t p1 = pb < g_sg[pi].hi ? pb : g_sg[pi].hi;
+                if (p1 > p0) {
+                    vlo = g_vm[vi].vlo + (uint64_t)(p0 - g_vm[vi].plo);
+                    vhi = g_vm[vi].vlo + (uint64_t)(p1 - g_vm[vi].plo);
+                    vbuf = g_sg[pi].buf;
+                    voff = (VkDeviceSize)(p0 - g_sg[pi].lo);
+                    have_v = 1;
+                    break;
+                }
+            }
+        }
+    }
+    pthread_rwlock_unlock(&g_rw);
+    if (!have_p && !have_v) return 0;
+    if (have_p && (!have_v || plo <= vlo)) {
+        *run_lo = plo; *run_len = phi - plo; *buf = pbuf; *off = poff;
+    } else {
+        *run_lo = vlo; *run_len = vhi - vlo; *buf = vbuf; *off = voff;
+    }
+    return 1;
 }
 
 // Raw global memory's sink (dmsh_abi.h DMSH_GMEM_MAP_*, entry 0's words 6 and 7; vk_android_spv.py gmem_sink): the device address of a buffer of its own that the library's
@@ -1227,6 +1285,7 @@ void mtl_vpool_map(uint64_t vaddr, uint64_t paddr, uint64_t size) {
     pthread_rwlock_wrlock(&g_rw);
     vm_set_locked((uintptr_t)vaddr, (uintptr_t)(vaddr + size), (uintptr_t)paddr);
     pthread_rwlock_unlock(&g_rw);
+    vka_tbuf_vmap(vaddr, size, paddr == 0);
 }
 static void lazy_release_note(uintptr_t lo, uintptr_t hi) {
     pthread_mutex_lock(&g_pmu);   // pools not placed yet (DM_VK_PLACE_LAZY) over the range: their storage leaves the guest too

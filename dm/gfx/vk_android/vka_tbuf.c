@@ -207,7 +207,7 @@ VkBufferView vka_tbuf_view(int id, int writes, uint8_t dim) {
 }
 
 // ---------- Images of buffer textures ----------
-typedef struct { uint64_t addr, bytes, last, copied_frame, hash; uint32_t elems, w, h; int format, is2d, laid, dirty, hash_ok; VkFormat vfmt; VkImage img; VkDeviceMemory mem; VkImageView v; } timg;
+typedef struct { uint64_t addr, bytes, last, copied_frame, hash; uint32_t elems, w, h; int format, is2d, laid, dirty, hash_ok, sparse, need_clear; VkFormat vfmt; VkImage img; VkDeviceMemory mem; VkImageView v; } timg;
 static timg g_i[NIMG]; static _Atomic int g_ni;
 static int16_t g_ihead[NIMG], g_inext[NIMG];   // 1-based slot indices (0 = empty)
 static uint64_t g_i_lo, g_i_hi;                // address span of cached images, for fast rejection in vka_tbuf_wrote
@@ -255,6 +255,23 @@ void vka_tbuf_wrote(uint64_t addr, uint64_t n) {
     if (hit) atomic_fetch_add_explicit(&g_twrote_gen, 1, memory_order_release);
     pthread_mutex_unlock(&g_mu);
 }
+void vka_tbuf_vmap(uint64_t addr, uint64_t n, int unmap) {
+    if (!n) return;
+    int ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
+    if (!ni) return;
+    pthread_mutex_lock(&g_mu);
+    int hit = 0;
+    if (g_i_hi && addr < g_i_hi && g_i_lo < addr + n) {
+        ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
+        for (int i = 0; i < ni; i++) if (addr < g_i[i].addr + g_i[i].bytes && g_i[i].addr < addr + n) {
+            g_i[i].dirty = 1; g_i[i].hash_ok = 0;
+            if (unmap) g_i[i].need_clear = 1;
+            hit = 1;
+        }
+    }
+    if (hit) atomic_fetch_add_explicit(&g_twrote_gen, 1, memory_order_release);
+    pthread_mutex_unlock(&g_mu);
+}
 static void destroy_img(void *a) {
     timg *x = a;
     if (x->v) vk.vkDestroyImageView(V.dev, x->v, NULL);
@@ -289,7 +306,7 @@ static timg *img_make(const tb_t *t, int is2d, VkFormat vfmt) {   // (g_mu held)
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = t->f.vk != vfmt ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, .imageType = is2d ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_1D,
                             .format = t->f.vk, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
-    timg x = {t->addr, t->bytes, 0, 0, 0, t->elems, w, h, t->format, is2d, 0, 1, 0, vfmt, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    timg x = {t->addr, t->bytes, 0, 0, 0, t->elems, w, h, t->format, is2d, 0, 1, 0, 0, 0, vfmt, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkResult r = vk.vkCreateImage(V.dev, &ci, NULL, &x.img);
     if (!r) {
         VkMemoryRequirements mr; vk.vkGetImageMemoryRequirements(V.dev, x.img, &mr);
@@ -367,31 +384,96 @@ void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
     if (!x || (x->copied_frame == fr && !x->dirty)) { pthread_mutex_unlock(&g_mu); return; }
     uint64_t n = is2d ? t.elems : x->w, bytes = n * t.f.bpb;
     VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0;
-    if (vka_addr_run(t.addr, bytes, &buf, &off) < bytes) { pthread_mutex_unlock(&g_mu); not_placed(&t, "sampled image"); return; }
-    if (off % t.f.bpb) {
-        pthread_mutex_unlock(&g_mu); static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8)
-            VRED("buffer texture ID %d at %#llx: offset %#llx in its segment is not a multiple of its texel size (%u): not copied into its image", id, (unsigned long long)t.addr, (unsigned long long)off, t.f.bpb);
+    if (vka_addr_run(t.addr, bytes, &buf, &off) == bytes) {
+        if (off % t.f.bpb) {
+            pthread_mutex_unlock(&g_mu); static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8)
+                VRED("buffer texture ID %d at %#llx: offset %#llx in its segment is not a multiple of its texel size (%u): not copied into its image", id, (unsigned long long)t.addr, (unsigned long long)off, t.f.bpb);
+            return;
+        }
+        vka_barrier(cb);   // the work recorded before (stores into the memory) before the copy reads it
+        if (!x->laid) {
+            VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                      .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = x->img,
+                                      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+            x->laid = 1;
+        }
+        VkBufferImageCopy rg[2]; uint32_t nr = 0;
+        if (is2d) {
+            uint32_t full = t.elems / ROW, rem = t.elems % ROW;
+            if (full) rg[nr++] = (VkBufferImageCopy){off, ROW, full, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {ROW, full, 1}};
+            if (rem) rg[nr++] = (VkBufferImageCopy){off + (VkDeviceSize)full * ROW * t.f.bpb, rem, 1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, (int32_t)full, 0}, {rem, 1, 1}};
+        } else rg[nr++] = (VkBufferImageCopy){off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {x->w, 1, 1}};
+        vk.vkCmdCopyBufferToImage(cb, buf, x->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg);
+        vka_barrier(cb);   // the copy before the reads
+        x->copied_frame = fr; x->dirty = 0; x->need_clear = 0; x->last = fr; x->hash = h; x->hash_ok = hok;
+        static int noted; if (!noted++) VLOG("buffer textures: read as %s images, copied from guest memory on the GPU at their first use in a frame and after GPU writes (first: texture ID %d, %u elements, VkFormat %d)",
+                                             is2d ? "2D (16384-texel rows)" : "1D", id, t.elems, t.f.vk);
+        pthread_mutex_unlock(&g_mu);
         return;
     }
-    vka_barrier(cb);   // the work recorded before (stores into the memory) before the copy reads it
+    // Multi-run path for fragmented / sparse virtual-pool buffer textures: copy every mapped run in [t.addr, t.addr + bytes)
+    uint64_t end = t.addr + bytes, rlo = 0, rlen = 0;
+    if (!vka_addr_next(t.addr, end, &rlo, &rlen, &buf, &off)) {
+        pthread_mutex_unlock(&g_mu); not_placed(&t, "sampled image"); return;
+    }
+    x->sparse = 1;
+    vka_barrier(cb);   // prior GPU writes to guest memory before the copies read it
     if (!x->laid) {
         VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                                   .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = x->img,
                                   .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
         x->laid = 1;
+        x->need_clear = 1;
     }
-    VkBufferImageCopy rg[2]; uint32_t nr = 0;
-    if (is2d) {
-        uint32_t full = t.elems / ROW, rem = t.elems % ROW;
-        if (full) rg[nr++] = (VkBufferImageCopy){off, ROW, full, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {ROW, full, 1}};
-        if (rem) rg[nr++] = (VkBufferImageCopy){off + (VkDeviceSize)full * ROW * t.f.bpb, rem, 1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, (int32_t)full, 0}, {rem, 1, 1}};
-    } else rg[nr++] = (VkBufferImageCopy){off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {x->w, 1, 1}};
-    vk.vkCmdCopyBufferToImage(cb, buf, x->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg);
-    vka_barrier(cb);   // the copy before the reads
-    x->copied_frame = fr; x->dirty = 0; x->last = fr; x->hash = h; x->hash_ok = hok;
-    static int noted; if (!noted++) VLOG("buffer textures: read as %s images, copied from guest memory on the GPU at their first use in a frame and after GPU writes (first: texture ID %d, %u elements, VkFormat %d)",
-                                         is2d ? "2D (16384-texel rows)" : "1D", id, t.elems, t.f.vk);
+    if (x->need_clear) {
+        VkClearColorValue zero = {{0}};
+        VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vk.vkCmdClearColorImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &sr);
+        VkImageMemoryBarrier cb2 = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = x->img, .subresourceRange = sr};
+        vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &cb2);
+        x->need_clear = 0;
+    }
+    uint32_t bpb = t.f.bpb, nruns = 0; uint64_t copied = 0;
+    for (uint64_t cur = rlo; cur < end && vka_addr_next(cur, end, &rlo, &rlen, &buf, &off); ) {
+        cur = rlo + rlen;
+        uint64_t rel0 = rlo - t.addr;
+        uint64_t adj = (bpb - (rel0 % bpb)) % bpb;
+        if (adj >= rlen) continue;
+        rel0 += adj; off += adj; rlen -= adj;
+        rlen -= (rlen % bpb);
+        if (!rlen || (off % bpb)) continue;
+        uint32_t t0 = (uint32_t)(rel0 / bpb), cnt = (uint32_t)(rlen / bpb);
+        VkBufferImageCopy rg[3]; uint32_t nr = 0;
+        if (is2d) {
+            uint32_t col0 = t0 % ROW;
+            if (col0) {
+                uint32_t row0 = t0 / ROW, take = ROW - col0;
+                if (take > cnt) take = cnt;
+                rg[nr++] = (VkBufferImageCopy){off, take, 1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {(int32_t)col0, (int32_t)row0, 0}, {take, 1, 1}};
+                off += (VkDeviceSize)take * bpb; t0 += take; cnt -= take;
+            }
+            if (cnt >= ROW) {
+                uint32_t full = cnt / ROW, row = t0 / ROW;
+                rg[nr++] = (VkBufferImageCopy){off, ROW, full, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, (int32_t)row, 0}, {ROW, full, 1}};
+                off += (VkDeviceSize)full * ROW * bpb; t0 += full * ROW; cnt -= full * ROW;
+            }
+            if (cnt) {
+                uint32_t row = t0 / ROW;
+                rg[nr++] = (VkBufferImageCopy){off, cnt, 1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, (int32_t)row, 0}, {cnt, 1, 1}};
+            }
+        } else {
+            rg[nr++] = (VkBufferImageCopy){off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {(int32_t)t0, 0, 0}, {cnt, 1, 1}};
+        }
+        if (nr) { vk.vkCmdCopyBufferToImage(cb, buf, x->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg); nruns++; copied += rlen; }
+    }
+    vka_barrier(cb);   // all copies before shader reads
+    x->copied_frame = fr; x->dirty = 0; x->last = fr; x->hash = 0; x->hash_ok = 0;
+    static int snoted; if (!snoted++) VLOG("buffer textures: sparse/fragmented virtual-pool copy (%s image; first: texture ID %d, %u runs, %.1f / %.1f MiB mapped)",
+                                           is2d ? "2D" : "1D", id, nruns, copied / 1048576.0, bytes / 1048576.0);
     pthread_mutex_unlock(&g_mu);
 }
 VkImageView vka_tbuf_image_view(int id, uint8_t dim) {

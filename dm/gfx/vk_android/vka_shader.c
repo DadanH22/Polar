@@ -733,10 +733,31 @@ VkShaderModule vka_shader_module(vka_shader *s, int variant) {
     if (variant < 0 || variant > DMSH_VK_MOD_TF) return VK_NULL_HANDLE;
     if (s->mods[variant]) return s->mods[variant];
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, variant);
-    if (!m) return VK_NULL_HANDLE;
-    const char *why = NULL; char err[256];
-    VkShaderModule mod = spv_module(s->lib, s->e, m, s->key, &why, err, sizeof err);
-    if (!mod) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx variant %d: %s", (unsigned long long)s->key, variant, why); return VK_NULL_HANDLE; }
+    const char *why = NULL; char err[256] = "";
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (m) {
+        mod = spv_module(s->lib, s->e, m, s->key, &why, err, sizeof err);
+    } else if (variant == DMSH_VK_MOD_DUAL && s->e->stage == DMSH_VK_STAGE_FS && s->e->fout_mask == 0x3 && !s->dual_fail) {
+        const dmsh_vk_module *mb = vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE);
+        size_t nb = 0, on = 0;
+        uint32_t *w = mb ? lib_words(s->lib, s->e, mb, &nb, err, sizeof err) : NULL;
+        if (w) prep_words(s->e, s->key, &w, &nb);
+        uint32_t *o = w ? vka_spv_dual_src(w, nb / 4, &on, err, sizeof err) : NULL;
+        free(w);
+        if (o) {
+            VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
+            VkResult r = create_stage_module(s->e->stage, &ci, &mod);
+            free(o);
+            if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; why = err; }
+            else { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("fragment shader %016llx: dual-source module synthesized at runtime (Location 1 -> Location 0 Index 1)", (unsigned long long)s->key); }
+        } else {
+            why = err[0] ? err : "vka_spv_dual_src failed";
+        }
+        if (!mod) s->dual_fail = 1;
+    } else {
+        return VK_NULL_HANDLE;
+    }
+    if (!mod) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx variant %d: %s", (unsigned long long)s->key, variant, why ? why : "module creation failed"); return VK_NULL_HANDLE; }
     pthread_mutex_lock(&g_mu);
     if (s->mods[variant]) { pthread_mutex_unlock(&g_mu); vk.vkDestroyShaderModule(V.dev, mod, NULL); return s->mods[variant]; }
     s->mods[variant] = mod;
@@ -934,10 +955,15 @@ VkShaderModule vka_shader_tex_module(vka_shader *s, const vka_texmod_key *key) {
     pthread_mutex_unlock(&g_mu);
     VkShaderModule mod = VK_NULL_HANDLE; char err[256] = "";
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, k.variant);
+    int synth_dual = 0;
+    if (!m && k.variant == DMSH_VK_MOD_DUAL && s->e->stage == DMSH_VK_STAGE_FS && s->e->fout_mask == 0x3) {
+        m = vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE); synth_dual = 1;
+    }
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
     if (!m) snprintf(err, sizeof err, "no module of variant %d", k.variant);
     if (w) prep_words(s->e, s->key, &w, &nb);
     size_t on = 0; uint32_t *o;
+    if (w && synth_dual) { o = vka_spv_dual_src(w, nb / 4, &on, err, sizeof err); free(w); w = o; nb = on * 4; }
     if (w && (k.vin_u | k.vin_s)) { o = vka_spv_vin_retype(w, nb / 4, k.vin_u, k.vin_s, &on, err, sizeof err); free(w); w = o; nb = on * 4; }
     if (w && (k.fout_u | k.fout_s)) { o = vka_spv_fout_retype(w, nb / 4, k.fout_u, k.fout_s, &on, err, sizeof err); free(w); w = o; nb = on * 4; }
     if (w && k.frz >= 0) { o = vka_spv_spec_freeze(w, nb / 4, DMSH_VK_SPEC_GL_DEPTH, (uint32_t)k.frz, &on); if (o) { free(w); w = o; nb = on * 4; } }
@@ -1318,13 +1344,21 @@ VkShaderModule vka_shader_precomp_variant(const vka_shlib *L, const dmsh_vk_entr
         var = want_shfl ? DMSH_VK_MOD_SHUFFLE_LDS : DMSH_VK_MOD_BASE;
     }
     const dmsh_vk_module *m = vka_shlib_module(L, e, var);
+    int synth_dual = 0;
     if (!m && rec->stage == DMSH_VK_STAGE_CS) m = vka_shlib_module(L, e, DMSH_VK_MOD_BASE);
+    if (!m && rec->stage == DMSH_VK_STAGE_FS && var == DMSH_VK_MOD_DUAL && e->fout_mask == 0x3) {
+        m = vka_shlib_module(L, e, DMSH_VK_MOD_BASE); synth_dual = 1;
+    }
     if (!m) return VK_NULL_HANDLE;
     char err[256] = ""; size_t nb = 0, on = 0;
     uint32_t *w = lib_words(L, e, m, &nb, err, sizeof err);
     if (!w) return VK_NULL_HANDLE;
     prep_words(e, e->key, &w, &nb);
     uint32_t *o = NULL;
+    if (w && synth_dual) {
+        o = vka_spv_dual_src(w, nb / 4, &on, err, sizeof err);
+        free(w); w = o; nb = on * 4;
+    }
     if (rec->stage == DMSH_VK_STAGE_VS && (rec->vin_u | rec->vin_s)) {
         o = vka_spv_vin_retype(w, nb / 4, rec->vin_u, rec->vin_s, &on, err, sizeof err);
         free(w); w = o; nb = on * 4;

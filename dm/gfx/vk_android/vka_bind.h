@@ -63,6 +63,7 @@ extern int vka_texu_elem;
 // device's dev_align refuses the draw. An UNKNOWN record refuses it too. *uses_pool's bits: VKA_POOL_READS the shader reads set 1 (the pools), VKA_POOL_DYN it has
 // dynamic handle arrays (DMSH_VK_KIND_TEX_DYN / SAMP_DYN), so c2 holds slot indices and the replay binds slot k at element k (nvn_mtl.m's TEXD / SAMPD)
 #define VKA_RF_DYN 0x80   // vka_res.flags: an element of a dynamic handle array (most elements hold nothing the shader reads: nothing is reported for them)
+#define VKA_RF_C2A 0x40   // vka_res.flags: an element of a c2 handle array (DMSH_VK_KIND_TEX_C2A: spans all c2 slots, including unrelated texture targets)
 // dmsh_vk_bind.flags of a record the replay rewrote (vka_shader.c tabpool): the one sampler of an array over a table of handles in a uniform buffer whose
 // textures the module now reads through the texture pool (vka_spv_table_pool), so the shader reads set 1
 #define VKA_BF_TABPOOL 0x40

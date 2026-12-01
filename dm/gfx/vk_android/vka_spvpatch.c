@@ -2512,3 +2512,68 @@ cleanup:
     free(sites); free(o.w);
     return res;
 }
+
+// vka_spv_dual_src: rewrite a pixel shader that writes Output variables at Location 0 and Location 1 so output 1 is
+// decorated Location 0, Index 1 for dual-source blending (VK_BLEND_FACTOR_*SRC1*). Keeps annotation section ordering
+// and instruction word counts strictly valid; ID bound is unchanged.
+uint32_t *vka_spv_dual_src(const uint32_t *w, size_t nw, size_t *out_nw, char *err, size_t errn) {
+    enum { DecIndex = 32 };
+    if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
+    uint32_t bound = w[3];
+    uint8_t *is_out = calloc(bound, 1), *has_loc = calloc(bound, 1), *has_idx = calloc(bound, 1);
+    uint32_t *loc = calloc(bound, 4);
+    vec_t o = {0};
+    if (!is_out || !has_loc || !has_idx || !loc) { snprintf(err, errn, "out of memory"); goto fail; }
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) { snprintf(err, errn, "bad instruction at word %zu", i); goto fail; }
+        if (op == OpFunction) break;
+        if (op == OpDecorate && len == 4 && w[i + 1] < bound) {
+            if (w[i + 2] == DecLocation) { loc[w[i + 1]] = w[i + 3]; has_loc[w[i + 1]] = 1; }
+            else if (w[i + 2] == DecIndex) has_idx[w[i + 1]] = 1;
+        } else if (op == OpVariable && len >= 4 && w[i + 3] == SCOutput && w[i + 2] < bound) {
+            is_out[w[i + 2]] = 1;
+        }
+        i += len;
+    }
+    uint32_t out0 = 0, out1 = 0; int n0 = 0, n1 = 0, other = 0;
+    for (uint32_t id = 1; id < bound; id++) {
+        if (!is_out[id] || !has_loc[id]) continue;
+        if (loc[id] == 0) { out0 = id; n0++; }
+        else if (loc[id] == 1) { out1 = id; n1++; }
+        else other++;
+    }
+    if (n0 != 1 || n1 != 1 || other != 0) {
+        snprintf(err, errn, "expected unique outputs at locations 0 and 1 (got n0=%d n1=%d other=%d)", n0, n1, other);
+        goto fail;
+    }
+    if (has_idx[out1]) {
+        snprintf(err, errn, "output 1 (id %u) already has an Index decoration", out1);
+        goto fail;
+    }
+    (void)out0;
+    if (!put_n(&o, w, 5)) { snprintf(err, errn, "out of memory"); goto fail; }
+    int patched = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) { snprintf(err, errn, "bad instruction at word %zu", i); goto fail; }
+        if (op == OpDecorate && len == 4 && w[i + 1] == out1 && w[i + 2] == DecLocation && w[i + 3] == 1) {
+            uint32_t rep[8] = {
+                4u << 16 | OpDecorate, out1, DecLocation, 0,
+                4u << 16 | OpDecorate, out1, DecIndex,    1,
+            };
+            if (!put_n(&o, rep, 8)) { snprintf(err, errn, "out of memory"); goto fail; }
+            patched++;
+        } else {
+            if (!put_n(&o, w + i, len)) { snprintf(err, errn, "out of memory"); goto fail; }
+        }
+        i += len;
+    }
+    if (patched != 1) { snprintf(err, errn, "expected 1 Location 1 decoration on id %u, patched %d", out1, patched); goto fail; }
+    free(is_out); free(has_loc); free(has_idx); free(loc);
+    *out_nw = o.n;
+    return o.w;
+fail:
+    free(is_out); free(has_loc); free(has_idx); free(loc); free(o.w);
+    return NULL;
+}
