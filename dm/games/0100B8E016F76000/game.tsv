@@ -43,6 +43,10 @@ tex_flush_upload	on
 # Some title backgrounds are filled after initialization without an NVN flush.
 tex_dirty_upload	on
 
+# Dynamic resolution and attachment feedback loops are required together to clear the in-game corruption (title screen, 3D map menu):
+# the native 70–100% scale controller and Turnip's feedback-loop dynamic state both default off.
+game_env	DM_DYNAMIC_RESOLUTION=1
+
 # ---- Shader split ----
 shader_groups	/Enlighten/=enlighten /movie/=movie /sound/=sound /movie_logo/=movielogo
 shader_note	NieR:Automata The End of YoRHa Edition shaders
