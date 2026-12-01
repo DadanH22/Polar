@@ -2244,9 +2244,19 @@ uint32_t *vka_spv_safe_fminmax(const uint32_t *w, size_t nw, size_t *out_nw, int
             uint32_t orig_rid = w[i + 2];
             uint8_t ncomp = is_vecf[rtype] ? vcomp[rtype] : 0;
             if (gop == 37 || gop == 40 || gop == 43) {
-                // FMin/FMax/FClamp -> NMin/NMax/NClamp: same result id, same operands, new opcode
-                uint32_t n[] = {len | OpExtInst, rtype, orig_rid, set, gop == 37 ? 79u : gop == 40 ? 80u : 81u, w[i + 5], w[i + 6]};
-                if (!put_n(&o, n, len)) goto oom;
+                // FMin/FMax/FClamp -> NMin/NMax/NClamp: same result id, same operands, new opcode.
+                // FClamp has 3 operands (x,min,max) at words[5..7]; FMin/FMax have 2 (x,y) at words[5..6].
+                uint32_t nops = (gop == 43) ? 8u : 7u;
+                uint32_t n[8];
+                n[0] = nops << 16 | OpExtInst;
+                n[1] = rtype;
+                n[2] = orig_rid;
+                n[3] = set;
+                n[4] = gop == 37 ? 79u : gop == 40 ? 80u : 81u;
+                n[5] = w[i + 5];
+                n[6] = w[i + 6];
+                if (gop == 43) n[7] = w[i + 7];   // FClamp max operand — MUST NOT be dropped
+                if (!put_n(&o, n, nops)) goto oom;
             } else if (gop == 31 || gop == 29) {
                 // Sqrt/Log2: NMax(x, guard) -> tmp, then Sqrt/Log2(tmp) -> orig_rid
                 uint32_t guard_id = (gop == 31) ? zero_id : tiny_id;  // zero for Sqrt, smallest_normal for Log2
@@ -2355,6 +2365,7 @@ uint32_t *vka_spv_sanitize_outputs(const uint32_t *w, size_t nw, size_t *out_nw,
     if (!ns) { free(sites); free(site_is_img); free(var_ptr); free(var_ncomp); free(var_is_builtin); free(type_ncomp); free(vec_type_id); free(bt_vec); free(id_type); return NULL; }
     // Allocate ids: neg_const, pos_const, zer_const at bound..bound+2; bool type if missing
     uint32_t neg_id = bound, pos_id = bound + 1, zer_id = bound + 2, cid = bound + 3, nb = bound + 3;
+    int mk_bt = !bt;   // flag: we need to emit OpTypeBool if we allocated it
     if (!bt) { bt = nb++; }
     // Per site: isnan(bool), v1(float), tmp(float) = 3 ids; vector sites need bool vector type + vector zero/neg/pos composites
     for (size_t k = 0; k < ns; k++) {
@@ -2374,11 +2385,11 @@ uint32_t *vka_spv_sanitize_outputs(const uint32_t *w, size_t nw, size_t *out_nw,
     for (size_t i = 5; i < nw;) {
         uint32_t len = w[i] >> 16;
         if (i == first_fn) {
-            uint32_t neg[] = {4u << 16 | OpConstant, ftype, neg_id, 0xc0900000u};   // -65024.0
-            uint32_t pos[] = {4u << 16 | OpConstant, ftype, pos_id, 0x47700000u}; // +65024.0
+            uint32_t neg[] = {4u << 16 | OpConstant, ftype, neg_id, 0xc77e0000u};   // -65024.0 = 0xC77E0000
+            uint32_t pos[] = {4u << 16 | OpConstant, ftype, pos_id, 0x477e0000u}; // +65024.0 = 0x477E0000
             uint32_t zer[] = {4u << 16 | OpConstant, ftype, zer_id, 0};         // 0.0
             if (!put_n(&o, neg, 4) || !put_n(&o, pos, 4) || !put_n(&o, zer, 4)) goto oom;
-            if (!bt) { uint32_t b[] = {2u << 16 | OpTypeBool, cid}; if (!put_n(&o, b, 2)) goto oom; bt = cid; cid++; }
+            if (mk_bt) { uint32_t b[] = {2u << 16 | OpTypeBool, bt}; if (!put_n(&o, b, 2)) goto oom; }
         }
         if (si < ns && sites[si] == i) {
             uint8_t ncomp; uint32_t vtype, val_id, ptr_or_img_id, bcond;

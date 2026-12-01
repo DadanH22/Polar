@@ -351,7 +351,7 @@ static uint64_t g_spv_cache_salt;
 static uint64_t spv_cache_salt(void) {
     if (!g_spv_cache_salt) {
         uint64_t s = SPV_PATCHER_VERSION;
-        s ^= (uint64_t)(!!VKA_ENV("DM_VK_SAFE_FLOAT", 1)) << 1;
+        s ^= (uint64_t)((int)VKA_ENV("DM_VK_SAFE_FLOAT", 3)) << 1;
         s ^= (uint64_t)(!!VKA_ENV("DM_VK_SAFE_FDIV", 1)) << 2;
         s ^= (uint64_t)(!!VKA_ENV("DM_VK_SAFE_RSQT", 1)) << 3;
         g_spv_cache_salt = s;
