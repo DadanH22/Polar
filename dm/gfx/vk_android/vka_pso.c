@@ -3363,17 +3363,20 @@ VkPipeline vka_gfx_pipeline_vp(vka_shader *const sh[VKA_NSTAGE], const vka_layou
     if (V.gpl_indep) vka_shader_mono_scope(0);
     any = vp_ssbo[0] | vp_ssbo[1] | vp_ssbo[2] | vp_ssbo[3] | vp_ssbo[4];
     if (!any) return vka_gfx_pipeline_ex(sh, lay_mono, k, out_hybrid, out_lay);
+    static _Thread_local gkey_full last_vp; static _Thread_local gval *last_vp_g;
     gkey_full fk;
     size_t len = k->vin_static ? sizeof fk : offsetof(gkey_full, k.va);
-    memset(&fk, 0, len);
+    memset(&fk, 0, sizeof fk);   // zero whole struct: g_gfx compares sizeof(gkey_full) bytes in km_get/km_put
     memcpy(fk.sh, sh, sizeof fk.sh); fk.layout = lay_mono->layout; memcpy(fk.vp_ssbo, vp_ssbo, sizeof fk.vp_ssbo);
     memcpy(&fk.k, k, len - offsetof(gkey_full, k));
+    if (last_vp_g && !memcmp(&fk, &last_vp, sizeof fk)) return gval_use_ex(last_vp_g, sh, lay_mono, out_hybrid, out_lay);
     uint64_t h = fnv(&fk, len, 1469598103934665603ull);
     pthread_mutex_lock(&g_mu);
     gval *g = km_get(&g_gfx, &fk, h);
     if (g) {
         if (g->busy) busy_wait(g);
         pthread_mutex_unlock(&g_mu);
+        memcpy(&last_vp, &fk, sizeof fk); last_vp_g = g;
         return gval_use_ex(g, sh, lay_mono, out_hybrid, out_lay);
     }
     g = calloc(1, sizeof *g); g->busy = 1; km_put(&g_gfx, &fk, h, g);
@@ -3392,6 +3395,7 @@ VkPipeline vka_gfx_pipeline_vp(vka_shader *const sh[VKA_NSTAGE], const vka_layou
     __atomic_store_n(&g->busy, 0, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&g_busy_cv);
     pthread_mutex_unlock(&g_mu);
+    memcpy(&last_vp, &fk, sizeof fk); last_vp_g = g;
     return gval_use_ex(g, sh, lay_mono, out_hybrid, out_lay);
 }
 VkPipeline vka_gfx_pipeline(vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k) {
