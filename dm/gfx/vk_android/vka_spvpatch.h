@@ -37,9 +37,17 @@ int vka_spv_fout_comps(const uint32_t *w, size_t nw, uint8_t comp[8]);
 // 0*Inf is NaN, where Maxwell's RSQ gives a finite value. A malloc'd copy (*out_nw words; *changed), NULL with err empty when there is nothing to change
 uint32_t *vka_spv_safe_rsqrt(const uint32_t *w, size_t nw, size_t *out_nw, int *changed, char *err, size_t errn);
 // A scalar float OpFDiv has its divisor clamped to +/- the smallest normal float when |divisor| is smaller, so 1/0 cannot become Inf and a later
-// 0*Inf cannot become NaN (Maxwell gave a large finite quotient). A malloc'd copy (*out_nw words; *changed), NULL with err empty when there is
-// nothing to change, NULL with the reason in err when it cannot be rewritten.
+// 0*Inf cannot become NaN (Maxwell gave a large finite quotient). Vector divisions take the same guard with a matching vector bool condition type.
+// NULL with err empty when there is nothing to change, NULL with the reason in err when it cannot be rewritten.
 uint32_t *vka_spv_safe_fdiv(const uint32_t *w, size_t nw, size_t *out_nw, int *changed, char *err, size_t errn);
+// GLSL.std.450 FMin(37)/FMax(40)/FClamp(43) -> NMin(79)/NMax(80)/NClamp(81) (Maxwell FMNMX NaN-killing semantics), plus guards for Sqrt(31) via NMax(x,0.0)
+// and Log2(29) via NMax(x,smallest_normal). Scalar and float-vector operands. A malloc'd copy (*out_nw words; *changed), NULL with err empty when nothing
+// to change, NULL with err on failure.
+uint32_t *vka_spv_safe_fminmax(const uint32_t *w, size_t nw, size_t *out_nw, int *changed, char *err, size_t errn);
+// Sanitize a fragment shader's float colour/depth outputs and float image writes: kill NaN to 0.0 (OpFOrdEqual+OpSelect), then symmetrically clamp to
+// [-65024.0,+65024.0] via NClamp so B10G11R11_UFLOAT_PACK32 cannot overflow to Inf and signed G-Buffer targets keep negative values. Skips BuiltIn outputs
+// (FragDepth etc.) and integer outputs/images. A malloc'd copy (*out_nw words; *changed), NULL with err empty when nothing to change.
+uint32_t *vka_spv_sanitize_outputs(const uint32_t *w, size_t nw, size_t *out_nw, int *changed, char *err, size_t errn);
 // Texture-use feedback for the texture pool (vka_spvpatch.c vka_spv_pool_fb): before each read of the pool (a one-index access chain into the sampled-image array at set
 // `set` binding `tex_binding`) the module sets bit (id & 31) of word id >> 5 of a storage buffer at set `fb_set` binding `fb_binding`, id the index's low 20 bits: an atomic
 // OR when a load finds the bit clear. flags: VKA_PFB_VTX_STORES (the device has vertexPipelineStoresAndAtomics: vertex, tessellation and geometry modules may take it),

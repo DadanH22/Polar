@@ -481,6 +481,25 @@ static void safe_fdiv(uint64_t key, uint32_t **w, size_t *nb) {
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("shader %016llx: scalar divides guarded against a zero divisor (DM_VK_SAFE_FDIV)", (unsigned long long)key);
     free(*w); *w = o; *nb = on * sizeof **w;
 }
+// GLSL.std.450 FMin/FMax/FClamp -> NMin/NMax/NClamp (Maxwell FMNMX NaN-killing), plus Sqrt/Log2 guards. DM_VK_SAFE_FLOAT=0 disables all new guards.
+static void safe_fminmax(uint64_t key, uint32_t **w, size_t *nb) {
+    if (!VKA_ENV("DM_VK_SAFE_FLOAT", 1)) return;
+    size_t on = 0; int ch = 0; char e[256] = "";
+    uint32_t *o = vka_spv_safe_fminmax(*w, *nb / sizeof **w, &on, &ch, e, sizeof e);
+    if (!o) { if (e[0]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx: fminmax/sqrt/log2 not made safe: %s", (unsigned long long)key, e); } return; }
+    static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("shader %016llx: FMin/FMax/FClamp made NaN-killing, Sqrt/Log2 guarded (DM_VK_SAFE_FLOAT)", (unsigned long long)key);
+    free(*w); *w = o; *nb = on * sizeof **w;
+}
+// Sanitize fragment colour/depth outputs: NaN->0.0, clamp to [-65024,+65024] so B10G11R11 cannot overflow to Inf. DM_VK_SAFE_FLOAT=0 disables.
+static void sanitize_outputs(uint64_t key, int stage, uint32_t **w, size_t *nb) {
+    if (!VKA_ENV("DM_VK_SAFE_FLOAT", 1)) return;
+    if (stage != DMSH_VK_STAGE_FS) return;
+    size_t on = 0; int ch = 0; char e[256] = "";
+    uint32_t *o = vka_spv_sanitize_outputs(*w, *nb / sizeof **w, &on, &ch, e, sizeof e);
+    if (!o) { if (e[0]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx: outputs not sanitized: %s", (unsigned long long)key, e); } return; }
+    static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("shader %016llx: colour outputs sanitized against NaN/Inf/B10G11R11 overflow (DM_VK_SAFE_FLOAT)", (unsigned long long)key);
+    free(*w); *w = o; *nb = on * sizeof **w;
+}
 // The library's words for a module, made ready for this device: subgroups of one lane where the stage has none (single_lane), a geometry shader's empty runs filled (gs_fill)
 static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_t *nb) {
     if (e->stage == DMSH_VK_STAGE_FS) {
@@ -493,6 +512,8 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
     gs_fill(key, e->stage, w, nb);
     safe_rsqrt(key, w, nb);
     safe_fdiv(key, w, nb);
+    safe_fminmax(key, w, nb);
+    sanitize_outputs(key, e->stage, w, nb);
 }
 // 512-entry reflection capture table). An entry's records of kind TEX_UBO with a count (a combined image sampler array whose element k is the handle at byte off + 8 k of
 // uniform slot reg, all elements with one sampler: skind SAMP, SAMP_TEX or SAMP_ID) are planned once: every module of the entry is rewritten on trial, and when all take it

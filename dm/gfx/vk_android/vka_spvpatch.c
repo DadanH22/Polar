@@ -1619,54 +1619,82 @@ none:
 }
 #undef TP_OP
 
-// Vulkan's GLSL.std.450 InverseSqrt(0) gives Inf, and a later 0*Inf is NaN; Maxwell's RSQ gives a finite result. Clamp the scalar operand to the smallest normal
-// float first, so a degenerate normal (dot 0) produces a large finite inverse instead. Vector operands are left as they are: the degenerate-normal case is scalar.
-// shortcut: no same-shape constant for vector operands; add an OpConstantComposite to cover them if a game shows NaN from one.
+// Vulkan's GLSL.std.450 InverseSqrt(0) gives Inf, and a later 0*Inf is NaN; Maxwell's RSQ gives a finite result. Clamp the scalar or vector operand to the
+// smallest normal float first, so a degenerate normal produces a large finite inverse instead. Vector operands get an OpConstantComposite of the smallest
+// normal of matching shape. A malloc'd copy (*out_nw words; *changed), NULL with err empty when there is nothing to change.
 uint32_t *vka_spv_safe_rsqrt(const uint32_t *w, size_t nw, size_t *out_nw, int *changed, char *err, size_t errn) {
     *changed = 0; if (err) err[0] = 0;
     if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
     uint32_t bound = w[3], set = 0, ftype = 0; size_t first_fn = nw;
     static const char glsl[] = "GLSL.std.450";
+    // Track which IDs are OpTypeVector of 32-bit float (component count in vcomp, 0 = not a float vector)
+    uint8_t *is_vecf = calloc(bound, 1); uint8_t *vcomp = calloc(bound, 1);
+    if (!is_vecf || !vcomp) { free(is_vecf); free(vcomp); snprintf(err, errn, "out of memory"); return NULL; }
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
-        if (!len || i + len > nw) { snprintf(err, errn, "bad instruction at word %zu", i); return NULL; }
+        if (!len || i + len > nw) { free(is_vecf); free(vcomp); snprintf(err, errn, "bad instruction at word %zu", i); return NULL; }
         if (op == 11 && len == 6 && !memcmp(w + i + 2, glsl, sizeof glsl - 1)) set = w[i + 1];
         else if (op == OpTypeFloat && len >= 3 && w[i + 2] == 32) ftype = w[i + 1];
+        else if (op == OpTypeVector && len >= 4 && w[i + 2] == ftype && w[i + 3] > 1 && w[i + 3] <= 4 && w[i + 1] < bound) { is_vecf[w[i + 1]] = 1; vcomp[w[i + 1]] = (uint8_t)w[i + 3]; }
         else if (op == OpFunction && first_fn == nw) first_fn = i;
         i += len;
     }
-    if (!set || !ftype || first_fn == nw) return NULL;
+    if (!set || !ftype || first_fn == nw) { free(is_vecf); free(vcomp); return NULL; }
     size_t *sites = NULL, ns = 0;
     for (size_t i = 5; i < nw;) {
         uint32_t len = w[i] >> 16;
-        if ((w[i] & 0xffff) == OpExtInst && len == 6 && w[i + 1] == ftype && w[i + 3] == set && w[i + 4] == 32 && w[i + 5] < bound) {
-            size_t *p = realloc(sites, (ns + 1) * sizeof *sites); if (!p) { free(sites); snprintf(err, errn, "out of memory"); return NULL; }
+        if ((w[i] & 0xffff) == OpExtInst && len == 6 && w[i + 3] == set && w[i + 4] == 32 && w[i + 5] < bound &&
+            (w[i + 1] == ftype || is_vecf[w[i + 1]])) {
+            size_t *p = realloc(sites, (ns + 1) * sizeof *sites); if (!p) { free(sites); free(is_vecf); free(vcomp); snprintf(err, errn, "out of memory"); return NULL; }
             sites = p; sites[ns++] = i;
         }
         i += len;
     }
-    if (!ns) { free(sites); return NULL; }
-    uint32_t cid = bound, nb = bound + 1 + (uint32_t)ns;
+    if (!ns) { free(sites); free(is_vecf); free(vcomp); return NULL; }
+    uint32_t cid = bound, nb = bound + 1 + (uint32_t)ns * (1 + 2);
     vec_t o = {0}; size_t si = 0;
-    if (!put_n(&o, w, 5)) goto oom;   // the five header words are not instructions
+    if (!put_n(&o, w, 5)) goto oom;
     for (size_t i = 5; i < nw;) {
         uint32_t len = w[i] >> 16;
-        if (i == first_fn) { uint32_t c[] = {4u << 16 | 43, ftype, cid, 0x00800000u}; if (!put_n(&o, c, 4)) goto oom; }
+        if (i == first_fn) {
+            uint32_t c[] = {4u << 16 | 43, ftype, cid, 0x00800000u};   // OpConstant float smallest normal
+            if (!put_n(&o, c, 4)) goto oom;
+            cid++;
+        }
         if (si < ns && sites[si] == i) {
-            uint32_t rid = cid + 1 + (uint32_t)si;
-            uint32_t mx[] = {7u << 16 | OpExtInst, ftype, rid, set, 80, w[i + 5], cid};   // NMax(x, smallest normal)
-            uint32_t rs[] = {w[i], w[i + 1], w[i + 2], w[i + 3], w[i + 4], rid};
+            uint32_t itype = w[i + 1];   // result/operand type: ftype or OpTypeVector(ftype, N)
+            uint32_t rid = cid + (uint32_t)si * 3;
+            uint32_t vconst_id = 0;
+            if (is_vecf[itype]) {
+                // Build OpConstantComposite(itype, tiny, tiny, ...) of width vcomp[itype]
+                uint8_t ncomp = vcomp[itype];
+                uint32_t *cc = malloc((size_t)(5 + ncomp) * 4);
+                if (!cc) { free(sites); free(is_vecf); free(vcomp); free(o.w); snprintf(err, errn, "out of memory"); return NULL; }
+                cc[0] = (uint32_t)((5 + ncomp) << 16 | 52);   // OpConstantComposite
+                cc[1] = itype; cc[2] = cid;   // result type, result id
+                for (uint8_t k = 0; k < ncomp; k++) cc[3 + k] = cid + 1 + (uint32_t)si * 3 + (k >= 1 ? 0 : 0);  // will fix below
+                // The scalar tiny constant is at cid (created at first_fn). All components reference it.
+                for (uint8_t k = 0; k < ncomp; k++) cc[3 + k] = cid;
+                if (!put_n(&o, cc, 5 + ncomp)) { free(cc); goto oom; }
+                vconst_id = cid;
+                cid += 1 + ncomp;
+                free(cc);
+            } else {
+                vconst_id = cid;
+                cid++;
+            }
+            uint32_t mx[] = {7u << 16 | OpExtInst, itype, rid, set, 80, w[i + 5], vconst_id};   // NMax(x, smallest normal [vector or scalar])
+            uint32_t rs[] = {w[i], w[i + 1], w[i + 2], w[i + 3], w[i + 4], rid};                  // InverseSqrt(result, NMax output)
             if (!put_n(&o, mx, 7) || !put_n(&o, rs, 6)) goto oom;
             si++;
         } else if (!put_n(&o, w + i, len)) goto oom;
         i += len;
     }
-    free(sites);
-    o.w[3] = nb;   // the new constant and one result id per site
-    *out_nw = o.n; *changed = 1;
+    free(sites); free(is_vecf); free(vcomp);
+    o.w[3] = nb; *out_nw = o.n; *changed = 1;
     return o.w;
 oom:
-    free(sites); free(o.w); snprintf(err, errn, "out of memory"); return NULL;
+    free(sites); free(is_vecf); free(vcomp); free(o.w); snprintf(err, errn, "out of memory"); return NULL;
 }
 
 // A later EQUAL pass may compare FragDepth with a value calculated by another shader. Preserve the guest's separate scalar arithmetic operations (and explicit fma)
@@ -2015,18 +2043,23 @@ uint32_t *vka_spv_remap_sets(const uint32_t *w, size_t nw, const uint32_t map[4]
 }
 
 // Vulkan's 1/0 is Inf, and the game's next 0*Inf is NaN; Maxwell's divider gave a large finite value. Dying Light's depth linearisation
-// (and its ray/AABB math) divides 1.0 by an Fma of a decoded depth, which can be exactly zero. Guard every scalar float OpFDiv: before
+// (and its ray/AABB math) divides 1.0 by an Fma of a decoded depth, which can be exactly zero. Guard every scalar and vector float OpFDiv: before
 // it compute abs(denominator), replace |d| below the smallest normal float by the smallest normal with the same sign, then divide by
-// that. A degenerate divisor then gives a large finite quotient instead of Inf -> NaN. Vector divisions are left alone: the failing
-// case here is scalar, and a vector operand would need a constant composite of the same shape (as in vka_spv_safe_rsqrt).
-// New types/constants go before the first OpFunction (after the global variables, which do not use them); result ids are unique per site.
+// that. A degenerate divisor then gives a large finite quotient instead of Inf -> NaN. Vector divisions use OpTypeVector(OpTypeBool,N) as the
+// condition type for OpFOrdLessThan/OpSelect, matching the vector operand type. New types/constants go before the first OpFunction; result ids are
+// unique per site.
 uint32_t *vka_spv_safe_fdiv(const uint32_t *w, size_t nw, size_t *out_nw, int *changed, char *err, size_t errn) {
     enum { OpTypeBool = 20, OpConstant = 43, OpFunction = 54, OpFNegate = 127, OpFDiv = 136,
-           OpFOrdLessThan = 184, OpSelect = 169 };
+           OpFOrdLessThan = 184, OpSelect = 169, OpTypeVector = 23 };
     *changed = 0; if (err) err[0] = 0;
     if (nw < 5 || w[0] != 0x07230203 || w[3] > 0x3fffffff) { snprintf(err, errn, "not SPIR-V"); return NULL; }
     uint32_t bound = w[3], ftype = 0, bt = 0, fzero = 0, ftiny = 0; size_t first_fn = nw;
-    size_t *sites = NULL, ns = 0; uint32_t *ids = NULL; vec_t o = {0};
+    // Track float vector types: is_vecf[id] = 1, vcomp[id] = component count
+    uint8_t *is_vecf = calloc(bound, 1); uint8_t *vcomp = calloc(bound, 1);
+    // Track bool vector types created for each float vector type: bt_vec[ftype_vec_id] = bool vector type id
+    uint32_t *bt_vec = calloc(bound, sizeof *bt_vec);
+    if (!is_vecf || !vcomp || !bt_vec) { free(is_vecf); free(vcomp); free(bt_vec); snprintf(err, errn, "out of memory"); return NULL; }
+    size_t *sites = NULL, ns = 0; uint8_t *site_is_vec = NULL; vec_t o = {0}; uint32_t *ids = NULL;
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || len > nw - i) { snprintf(err, errn, "bad instruction at word %zu", i); goto oom; }
@@ -2035,20 +2068,31 @@ uint32_t *vka_spv_safe_fdiv(const uint32_t *w, size_t nw, size_t *out_nw, int *c
         else if (op == OpConstant && len == 4 && w[i + 1] == ftype) {
             if (w[i + 3] == 0) fzero = w[i + 2];
             else if (w[i + 3] == 0x00800000u) ftiny = w[i + 2];
-        } else if (op == OpFunction && first_fn == nw) first_fn = i;
+        } else if (op == OpTypeVector && len >= 4 && w[i + 2] == ftype && w[i + 3] > 1 && w[i + 3] <= 4 && w[i + 1] < bound) { is_vecf[w[i + 1]] = 1; vcomp[w[i + 1]] = (uint8_t)w[i + 3]; }
+        else if (op == OpFunction && first_fn == nw) first_fn = i;
         i += len;
     }
     if (!ftype || first_fn == nw) goto none;
     for (size_t i = 5; i < nw;) {
         uint32_t len = w[i] >> 16;
-        if (len == 5 && (w[i] & 0xffff) == OpFDiv && w[i + 1] == ftype && w[i + 2] < bound && w[i + 4] < bound) {
-            size_t *p = realloc(sites, (ns + 1) * sizeof *sites); if (!p) goto oom; sites = p; sites[ns++] = i;
+        if (len == 5 && (w[i] & 0xffff) == OpFDiv && w[i + 2] < bound && w[i + 4] < bound &&
+            (w[i + 1] == ftype || is_vecf[w[i + 1]])) {
+            size_t *p = realloc(sites, (ns + 1) * sizeof *sites); if (!p) goto oom; sites = p;
+            uint8_t *q = realloc(site_is_vec, (ns + 1) * sizeof *site_is_vec); if (!q) goto oom; site_is_vec = q;
+            sites[ns] = i; site_is_vec[ns] = is_vecf[w[i + 1]] ? 1 : 0; ns++;
         }
         i += len;
     }
     if (!ns) goto none;
+    // Allocate type/constant ids
     uint32_t nb = bound, mk_bt = !bt ? nb++ : 0, mk_zero = !fzero ? nb++ : 0, mk_tiny = !ftiny ? nb++ : 0;
     if (!bt) bt = mk_bt; if (!fzero) fzero = mk_zero; if (!ftiny) ftiny = mk_tiny;
+    // For each vector site, allocate OpTypeVector(OpTypeBool, N)
+    for (size_t k = 0; k < ns; k++) if (site_is_vec[k]) {
+        uint32_t itype = w[sites[k] + 1];
+        uint32_t bvec = nb++;
+        bt_vec[itype] = bvec;   // one bool vector type per float vector type
+    }
     ids = calloc(ns * 7, 4); if (!ids) goto oom;
     for (size_t k = 0; k < ns * 7; k++) ids[k] = nb++;
     if (!put_n(&o, w, 5)) goto oom;
@@ -2059,29 +2103,316 @@ uint32_t *vka_spv_safe_fdiv(const uint32_t *w, size_t nw, size_t *out_nw, int *c
             if (mk_bt) { uint32_t x[2] = {2u << 16 | OpTypeBool, bt}; if (!put_n(&o, x, 2)) goto oom; }
             if (mk_zero) { uint32_t x[4] = {4u << 16 | OpConstant, ftype, fzero, 0}; if (!put_n(&o, x, 4)) goto oom; }
             if (mk_tiny) { uint32_t x[4] = {4u << 16 | OpConstant, ftype, ftiny, 0x00800000u}; if (!put_n(&o, x, 4)) goto oom; }
+            // Emit OpTypeVector(OpTypeBool, N) for each vector site's float type
+            for (size_t k = 0; k < ns; k++) if (site_is_vec[k]) {
+                uint32_t itype = w[sites[k] + 1];
+                uint32_t bvec = bt_vec[itype];
+                uint8_t ncomp = vcomp[itype];
+                if (bvec) {
+                    uint32_t y[4] = {4u << 16 | OpTypeVector, bt, bvec, ncomp};
+                    if (!put_n(&o, y, 4)) goto oom;
+                }
+            }
         }
         if (si < ns && sites[si] == i) {
             uint32_t d = w[i + 4], num = w[i + 3], res = w[i + 2], *r = ids + si * 7;
-            uint32_t a[] = {5u << 16 | OpFOrdLessThan, bt,    r[0], d,    fzero};   // d < 0
-            uint32_t b[] = {4u << 16 | OpFNegate,       ftype, r[1], d};             // -d
-            uint32_t c[] = {6u << 16 | OpSelect,        ftype, r[2], r[0], r[1], d}; // |d|
-            uint32_t e[] = {5u << 16 | OpFOrdLessThan, bt,    r[3], r[2], ftiny};   // |d| < smallest normal
-            uint32_t f[] = {6u << 16 | OpSelect,        ftype, r[4], r[3], ftiny, r[2]}; // max(|d|, smallest normal)
-            uint32_t g[] = {4u << 16 | OpFNegate,       ftype, r[5], r[4]};          // -max
-            uint32_t h[] = {6u << 16 | OpSelect,        ftype, r[6], r[0], r[5], r[4]}; // same sign as d
-            uint32_t q[] = {5u << 16 | OpFDiv,          ftype, res,  num,  r[6]};
+            int isv = site_is_vec[si];
+            uint32_t itype = w[i + 1];   // ftype or OpTypeVector(ftype, N)
+            uint32_t ctype = isv ? bt_vec[itype] : bt;   // condition type: bool or bool vector
+            // a: d < 0  (OpFOrdLessThan, ctype, r0, d, fzero)
+            uint32_t a[] = {5u << 16 | OpFOrdLessThan, ctype, r[0], d, fzero};
+            // b: -d    (OpFNegate, itype, r1, d)
+            uint32_t b[] = {4u << 16 | OpFNegate, itype, r[1], d};
+            // c: |d|   (OpSelect, itype, r2, r0, r1, d)
+            uint32_t c[] = {6u << 16 | OpSelect, itype, r[2], r[0], r[1], d};
+            // e: |d| < tiny (OpFOrdLessThan, ctype, r3, r2, ftiny)
+            uint32_t e[] = {5u << 16 | OpFOrdLessThan, ctype, r[3], r[2], ftiny};
+            // f: max(|d|, tiny) (OpSelect, itype, r4, r3, ftiny, r2)
+            uint32_t f[] = {6u << 16 | OpSelect, itype, r[4], r[3], ftiny, r[2]};
+            // g: -max  (OpFNegate, itype, r5, r4)
+            uint32_t g[] = {4u << 16 | OpFNegate, itype, r[5], r[4]};
+            // h: signed max (OpSelect, itype, r6, r0, r5, r4)
+            uint32_t h[] = {6u << 16 | OpSelect, itype, r[6], r[0], r[5], r[4]};
+            // q: num / h (OpFDiv, itype, res, num, r6)
+            uint32_t q[] = {5u << 16 | OpFDiv, itype, res, num, r[6]};
             if (!put_n(&o, a, 5) || !put_n(&o, b, 4) || !put_n(&o, c, 6) || !put_n(&o, e, 5)
                 || !put_n(&o, f, 6) || !put_n(&o, g, 4) || !put_n(&o, h, 6) || !put_n(&o, q, 5)) goto oom;
             si++;
         } else if (!put_n(&o, w + i, len)) goto oom;
         i += len;
     }
-    free(sites); free(ids);
+    free(sites); free(site_is_vec); free(is_vecf); free(vcomp); free(bt_vec); free(ids);
     o.w[3] = nb; *out_nw = o.n; *changed = 1;
     return o.w;
 oom:
     snprintf(err, errn, "out of memory");
 none:
-    free(sites); free(ids); free(o.w);
+    free(sites); free(site_is_vec); free(is_vecf); free(vcomp); free(bt_vec); free(ids); free(o.w);
     return NULL;
+}
+
+// GLSL.std.450 FMin(37)/FMax(40)/FClamp(43) -> NMin(79)/NMax(80)/NClamp(81) (Maxwell FMNMX NaN-killing semantics), plus guards for Sqrt(31) via
+// NMax(x,0.0) and Log2(29) via NMax(x,smallest_normal). Scalar and float-vector operands; vector Sqrt/Log2 get an OpConstantComposite of the guard
+// value of matching shape. A malloc'd copy (*out_nw words; *changed), NULL with err empty when nothing to change.
+uint32_t *vka_spv_safe_fminmax(const uint32_t *w, size_t nw, size_t *out_nw, int *changed, char *err, size_t errn) {
+    enum { OpTypeFloat = 22, OpTypeVector = 23, OpConstant = 43, OpConstantComposite = 52, OpExtInst = 12, OpFunction = 54 };
+    *changed = 0; if (err) err[0] = 0;
+    if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
+    uint32_t bound = w[3], set = 0, ftype = 0; size_t first_fn = nw;
+    // Track float vector types: is_vecf[id] = 1, vcomp[id] = component count
+    uint8_t *is_vecf = calloc(bound, 1); uint8_t *vcomp = calloc(bound, 1);
+    static const char glsl[] = "GLSL.std.450";
+    if (!is_vecf || !vcomp) { free(is_vecf); free(vcomp); snprintf(err, errn, "out of memory"); return NULL; }
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) { free(is_vecf); free(vcomp); snprintf(err, errn, "bad instruction at word %zu", i); return NULL; }
+        if (op == 11 && len == 6 && !memcmp(w + i + 2, glsl, sizeof glsl - 1)) set = w[i + 1];
+        else if (op == OpTypeFloat && len >= 3 && w[i + 2] == 32) ftype = w[i + 1];
+        else if (op == OpTypeVector && len >= 4 && w[i + 2] == ftype && w[i + 3] > 1 && w[i + 3] <= 4 && w[i + 1] < bound) { is_vecf[w[i + 1]] = 1; vcomp[w[i + 1]] = (uint8_t)w[i + 3]; }
+        else if (op == OpFunction && first_fn == nw) first_fn = i;
+        i += len;
+    }
+    if (!set || !ftype || first_fn == nw) { free(is_vecf); free(vcomp); return NULL; }
+    // Collect sites: opcode in site_gop (37=FMin->79, 40=FMax->80, 43=FClamp->81, 31=Sqrt guard, 29=Log2 guard)
+    size_t *sites = NULL, ns = 0; uint8_t *site_gop = NULL;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (op == OpExtInst && len >= 6 && w[i + 1] == ftype && w[i + 3] == set && w[i + 5] < bound) {
+            uint32_t gop = w[i + 4];
+            uint8_t ng = 0;
+            if ((gop == 37 || gop == 40 || gop == 43) && len == 7) ng = 1;
+            else if ((gop == 31 || gop == 29) && len == 6 && (w[i + 1] == ftype || is_vecf[w[i + 1]])) ng = 1;
+            if (ng) {
+                size_t *p = realloc(sites, (ns + 1) * sizeof *sites); if (!p) { free(sites); free(site_gop); free(is_vecf); free(vcomp); snprintf(err, errn, "out of memory"); return NULL; }
+                sites = p;
+                uint8_t *q = realloc(site_gop, (ns + 1) * sizeof *site_gop); if (!q) { free(sites); free(site_gop); free(is_vecf); free(vcomp); snprintf(err, errn, "out of memory"); return NULL; }
+                site_gop = q;
+                sites[ns] = i; site_gop[ns] = ng; ns++;
+            }
+        }
+        i += len;
+    }
+    if (!ns) { free(sites); free(site_gop); free(is_vecf); free(vcomp); return NULL; }
+    // Allocate ids: smallest_normal constant at bound, zero constant at bound+1, then per-site result ids and vector constants
+    uint32_t tiny_id = bound, zero_id = bound + 1, cid = bound + 2, nb = bound + 2;
+    for (size_t k = 0; k < ns; k++) {
+        nb++;   // NMax/Sqrt/Log2 result id or FMin/FMax/FClamp replacement id
+        if (site_gop[k] == 31 || site_gop[k] == 29) nb++;   // intermediate NMax result id
+        if (is_vecf[w[sites[k] + 1]]) nb += (uint32_t)vcomp[w[sites[k] + 1]];   // vector constant composite components share the scalar constant
+    }
+    vec_t o = {0}; size_t si = 0;
+    if (!put_n(&o, w, 5)) goto oom;
+    for (size_t i = 5; i < nw;) {
+        uint32_t len = w[i] >> 16;
+        if (i == first_fn) {
+            uint32_t tiny[] = {4u << 16 | OpConstant, ftype, tiny_id, 0x00800000u};   // smallest normal
+            uint32_t zero[] = {4u << 16 | OpConstant, ftype, zero_id, 0};         // 0.0
+            if (!put_n(&o, tiny, 4) || !put_n(&o, zero, 4)) goto oom;
+        }
+        if (si < ns && sites[si] == i) {
+            uint32_t op = w[i] & 0xffff;
+            uint32_t gop = w[i + 4];
+            uint32_t rtype = w[i + 1];   // result/operand type
+            uint32_t orig_rid = w[i + 2];
+            uint8_t ncomp = is_vecf[rtype] ? vcomp[rtype] : 0;
+            if (gop == 37 || gop == 40 || gop == 43) {
+                // FMin/FMax/FClamp -> NMin/NMax/NClamp: same result id, same operands, new opcode
+                uint32_t n[] = {len | OpExtInst, rtype, orig_rid, set, gop == 37 ? 79u : gop == 40 ? 80u : 81u, w[i + 5], w[i + 6]};
+                if (!put_n(&o, n, len)) goto oom;
+            } else if (gop == 31 || gop == 29) {
+                // Sqrt/Log2: NMax(x, guard) -> tmp, then Sqrt/Log2(tmp) -> orig_rid
+                uint32_t guard_id = (gop == 31) ? zero_id : tiny_id;  // zero for Sqrt, smallest_normal for Log2
+                // Build guard vector constant if needed
+                uint32_t guard_eff = guard_id;
+                if (ncomp) {
+                    uint32_t *cc = malloc((size_t)(5 + ncomp) * 4);
+                    if (!cc) goto oom;
+                    cc[0] = (uint32_t)((5 + ncomp) << 16 | OpConstantComposite);
+                    cc[1] = rtype; cc[2] = cid;
+                    for (uint8_t k = 0; k < ncomp; k++) cc[3 + k] = guard_id;
+                    if (!put_n(&o, cc, 5 + ncomp)) { free(cc); goto oom; }
+                    guard_eff = cid;
+                    cid += (uint32_t)(1 + ncomp);
+                    free(cc);
+                }
+                uint32_t tmp = cid++;
+                uint32_t nmax[] = {7u << 16 | OpExtInst, rtype, tmp, set, 80, w[i + 5], guard_eff};   // NMax(x, guard)
+                uint32_t fin[] = {6u << 16 | OpExtInst, rtype, orig_rid, set, gop, tmp};  // Sqrt/Log2(tmp)
+                if (!put_n(&o, nmax, 7) || !put_n(&o, fin, 6)) goto oom;
+            }
+            si++;
+        } else if (!put_n(&o, w + i, len)) goto oom;
+        i += len;
+    }
+    free(sites); free(site_gop); free(is_vecf); free(vcomp);
+    o.w[3] = nb; *out_nw = o.n; *changed = 1;
+    return o.w;
+oom:
+    free(sites); free(site_gop); free(is_vecf); free(vcomp); free(o.w); snprintf(err, errn, "out of memory"); return NULL;
+}
+
+// Sanitize a fragment/compute shader's float colour/depth outputs and float image writes: kill NaN to 0.0 (OpFOrdEqual+OpSelect), then symmetrically
+// clamp to [-65024.0,+65024.0] via NClamp so B10G11R11_UFLOAT_PACK32 cannot overflow to Inf and signed G-Buffer targets keep negative values.
+// Skips BuiltIn outputs (FragDepth etc.) and integer outputs/images. Scalar and float-vector operands. OpImageWrite texels are sanitized too
+// (NieR's HDR bloom/post-process also runs in compute shaders).
+// A malloc'd copy (*out_nw words; *changed), NULL with err empty when nothing to change.
+uint32_t *vka_spv_sanitize_outputs(const uint32_t *w, size_t nw, size_t *out_nw, int *changed, char *err, size_t errn) {
+    enum { OpTypeBool = 20, OpTypeFloat = 22, OpTypeVector = 23, OpTypePointer = 32, OpVariable = 59, OpStore = 76, OpDecorate = 71,
+           OpExtInst = 12, OpConstant = 43, OpConstantComposite = 52, OpFunction = 54, OpSelect = 169, OpFOrdEqual = 183, OpImageWrite = 87 };
+    *changed = 0; if (err) err[0] = 0;
+    if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
+    uint32_t bound = w[3], ftype = 0, bt = 0, set = 0; size_t first_fn = nw;
+    // var_ptr[vid] = pointer TYPE id of Output variable vid; var_is_float_out[vid] = component count (1-4) or 0; var_is_builtin[vid] = 1
+    uint32_t *var_ptr = calloc(bound, sizeof *var_ptr);
+    uint8_t *var_ncomp = calloc(bound, 1); uint8_t *var_is_builtin = calloc(bound, 1);
+    // type_ncomp[tid] = component count if tid is a float vector/scalar type, 0 otherwise; vec_type_id[tid] = the OpTypeVector id itself
+    uint8_t *type_ncomp = calloc(bound, 1); uint32_t *vec_type_id = calloc(bound, sizeof *vec_type_id);
+    // bt_vec[vec_type_id] = OpTypeVector(OpTypeBool, N) id for a float vector type
+    uint32_t *bt_vec = calloc(bound, sizeof *bt_vec);
+    // id_type[id] = type ID of value id (for checking OpImageWrite texels)
+    uint32_t *id_type = calloc(bound, sizeof *id_type);
+    if (!var_ptr || !var_ncomp || !var_is_builtin || !type_ncomp || !vec_type_id || !bt_vec || !id_type) { free(var_ptr); free(var_ncomp); free(var_is_builtin); free(type_ncomp); free(vec_type_id); free(bt_vec); free(id_type); snprintf(err, errn, "out of memory"); return NULL; }
+    static const char glsl[] = "GLSL.std.450";
+    // First pass: type info, Output variables (var->ptr type), BuiltIn decoration, GLSL.std.450 set
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) { free(var_ptr); free(var_ncomp); free(var_is_builtin); free(type_ncomp); free(vec_type_id); free(bt_vec); snprintf(err, errn, "bad instruction at word %zu", i); return NULL; }
+        if (op == OpTypeFloat && len >= 3 && w[i + 2] == 32) ftype = w[i + 1];
+        else if (op == OpTypeBool && len == 2) bt = w[i + 1];
+        else if (op == 11 && len == 6 && !memcmp(w + i + 2, glsl, sizeof glsl - 1)) set = w[i + 1];
+        else if (op == OpTypeVector && len >= 4 && w[i + 1] < bound && w[i + 2] == ftype) { type_ncomp[w[i + 1]] = (uint8_t)w[i + 3]; vec_type_id[w[i + 1]] = w[i + 1]; }
+        else if (op == OpVariable && len >= 4 && w[i + 3] == SCOutput && w[i + 1] < bound && w[i + 2] < bound) var_ptr[w[i + 2]] = w[i + 1];   // var id -> pointer type id
+        else if (op == OpDecorate && len >= 4 && w[i + 2] == DecBuiltIn && w[i + 1] < bound) var_is_builtin[w[i + 1]] = 1;
+        else if (op == OpFunction && first_fn == nw) first_fn = i;
+        // Track the declared type of every value-defining instruction (result id word 2, type id word 3)
+        else if (len >= 4 && w[i + 2] < bound && (op == OpVariable || op == OpConstant || op == OpConstantComposite || op == OpLoad || op == OpExtInst || op == OpFOrdEqual || op == OpSelect)) id_type[w[i + 2]] = w[i + 3];
+        i += len;
+    }
+    if (!ftype || !set || first_fn == nw) { free(var_ptr); free(var_ncomp); free(var_is_builtin); free(type_ncomp); free(vec_type_id); free(bt_vec); free(id_type); return NULL; }
+    // Second pass: var_ncomp for float Output variables (pointee of var's pointer type)
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (op == OpVariable && len >= 4 && w[i + 3] == SCOutput && w[i + 1] < bound && w[i + 2] < bound) {
+            uint32_t vid = w[i + 2], ptid = w[i + 1];
+            for (size_t j = 5; j < nw;) {
+                uint32_t op2 = w[j] & 0xffff, len2 = w[j] >> 16;
+                if (op2 == OpTypePointer && len2 == 4 && w[j + 1] == ptid && w[j + 3] < bound) {
+                    if (type_ncomp[w[j + 3]]) var_ncomp[vid] = type_ncomp[w[j + 3]];
+                    break;
+                }
+                j += len2;
+            }
+        }
+        i += len;
+    }
+    // Collect sites: OpStore(ptr, val) to float non-BuiltIn Output variables; OpImageWrite(img, texel, ...) with float texel
+    size_t *sites = NULL, ns = 0; uint8_t *site_is_img = NULL;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (op == OpStore && len >= 3 && w[i + 1] < bound && var_ncomp[w[i + 1]] && !var_is_builtin[w[i + 1]]) {
+            size_t *p = realloc(sites, (ns + 1) * sizeof *sites); if (!p) { free(sites); free(site_is_img); free(var_ptr); free(var_ncomp); free(var_is_builtin); free(type_ncomp); free(vec_type_id); free(bt_vec); snprintf(err, errn, "out of memory"); return NULL; }
+            sites = p;
+            uint8_t *q = realloc(site_is_img, (ns + 1) * sizeof *site_is_img); if (!q) { free(sites); free(site_is_img); free(var_ptr); free(var_ncomp); free(var_is_builtin); free(type_ncomp); free(vec_type_id); free(bt_vec); snprintf(err, errn, "out of memory"); return NULL; }
+            site_is_img = q;
+            sites[ns] = i; site_is_img[ns] = 0; ns++;
+        } else if (op == OpImageWrite && len >= 3 && w[i + 2] < bound && id_type[w[i + 2]] < bound && type_ncomp[id_type[w[i + 2]]]) {
+        i += len;
+    }
+    if (!ns) { free(sites); free(site_is_img); free(var_ptr); free(var_ncomp); free(var_is_builtin); free(type_ncomp); free(vec_type_id); free(bt_vec); free(id_type); return NULL; }
+    // Allocate ids: neg_const, pos_const, zer_const at bound..bound+2; bool type if missing
+    uint32_t neg_id = bound, pos_id = bound + 1, zer_id = bound + 2, cid = bound + 3, nb = bound + 3;
+    if (!bt) { bt = nb++; }
+    // Per site: isnan(bool), v1(float), tmp(float) = 3 ids; vector sites need bool vector type + vector zero/neg/pos composites
+    for (size_t k = 0; k < ns; k++) {
+        uint8_t ncomp;
+        if (site_is_img[k]) {   // OpImageWrite: texel at word 3
+            uint32_t texel_id = w[sites[k] + 2];
+            ncomp = type_ncomp[id_type[texel_id]];
+        } else {   // OpStore: output var at word 1
+            ncomp = var_ncomp[w[sites[k] + 1]];
+        }
+        nb += 3;
+        if (ncomp > 1) { nb++; }   // OpTypeVector(OpTypeBool, N) for this vector type
+        if (ncomp > 1) { nb += (uint32_t)ncomp * 3; }   // vector neg/pos/zer composites: ncomp refs each (share scalar constants)
+    }
+    vec_t o = {0}; size_t si = 0;
+    if (!put_n(&o, w, 5)) goto oom;
+    for (size_t i = 5; i < nw;) {
+        uint32_t len = w[i] >> 16;
+        if (i == first_fn) {
+            uint32_t neg[] = {4u << 16 | OpConstant, ftype, neg_id, 0xc0900000u};   // -65024.0
+            uint32_t pos[] = {4u << 16 | OpConstant, ftype, pos_id, 0x47700000u}; // +65024.0
+            uint32_t zer[] = {4u << 16 | OpConstant, ftype, zer_id, 0};         // 0.0
+            if (!put_n(&o, neg, 4) || !put_n(&o, pos, 4) || !put_n(&o, zer, 4)) goto oom;
+            if (!bt) { uint32_t b[] = {2u << 16 | OpTypeBool, cid}; if (!put_n(&o, b, 2)) goto oom; bt = cid; cid++; }
+        }
+        if (si < ns && sites[si] == i) {
+            uint8_t ncomp; uint32_t vtype, val_id, ptr_or_img_id, bcond;
+            if (site_is_img[si]) {
+                // OpImageWrite: texel at word 3, sanitize it, patch word 3 with tmp
+                uint32_t img_id = w[i + 1], texel_id = w[i + 2];
+                uint32_t tex_type = id_type[texel_id];
+                ncomp = type_ncomp[tex_type];
+                vtype = tex_type;       // the texel's own type id (ftype or OpTypeVector(ftype,N))
+                val_id = texel_id;
+                ptr_or_img_id = img_id;
+            } else {
+                // OpStore: val at word 2, ptr at word 1
+                ptr_or_img_id = w[i + 1];
+                val_id = w[i + 2];
+                ncomp = var_ncomp[ptr_or_img_id];
+                vtype = ftype;
+            }
+            // bool condition type
+            if (ncomp == 1) { bcond = bt; }
+            else { uint32_t vt = 0; for (uint32_t t = 1; t < bound; t++) { if (type_ncomp[t] == ncomp && vec_type_id[t]) { vt = t; break; } } if (!vt) { si++; continue; } uint32_t bv = bt_vec[vt]; if (!bv) { bv = cid++; bt_vec[vt] = bv; uint32_t bvt[] = {4u << 16 | OpTypeVector, bt, bv, ncomp}; if (!put_n(&o, bvt, 4)) goto oom; } bcond = bv; }
+            // Build vector constants for vector outputs
+            uint32_t neg_c = neg_id, pos_c = pos_id, zer_c = zer_id;
+            if (ncomp > 1) {
+                uint32_t neg_v = cid++, pos_v = cid++, zer_v = cid++;
+                uint32_t *negc = malloc((size_t)(5 + ncomp) * 4);
+                uint32_t *posc = malloc((size_t)(5 + ncomp) * 4);
+                uint32_t *zerc = malloc((size_t)(5 + ncomp) * 4);
+                if (!negc || !posc || !zerc) { free(negc); free(posc); free(zerc); goto oom; }
+                negc[0] = (uint32_t)((5 + ncomp) << 16 | OpConstantComposite); negc[1] = vtype; negc[2] = neg_v;
+                posc[0] = (uint32_t)((5 + ncomp) << 16 | OpConstantComposite); posc[1] = vtype; posc[2] = pos_v;
+                zerc[0] = (uint32_t)((5 + ncomp) << 16 | OpConstantComposite); zerc[1] = vtype; zerc[2] = zer_v;
+                for (uint8_t k = 0; k < ncomp; k++) { negc[3 + k] = neg_id; posc[3 + k] = pos_id; zerc[3 + k] = zer_id; }
+                if (!put_n(&o, negc, 5 + ncomp) || !put_n(&o, posc, 5 + ncomp) || !put_n(&o, zerc, 5 + ncomp)) { free(negc); free(posc); free(zerc); goto oom; }
+                free(negc); free(posc); free(zerc);
+                neg_c = neg_v; pos_c = pos_v; zer_c = zer_v;
+            }
+            uint32_t isnan = cid++, v1 = cid++, tmp = cid++;
+            if (ncomp == 1) {
+                uint32_t isn[] = {5u << 16 | OpFOrdEqual, bcond, isnan, val_id, val_id};
+                uint32_t s1[] = {6u << 16 | OpSelect, ftype, v1, isnan, val_id, zer_c};
+                uint32_t nc[] = {7u << 16 | OpExtInst, ftype, tmp, set, 81, v1, neg_c, pos_c};
+                if (!put_n(&o, isn, 5) || !put_n(&o, s1, 6) || !put_n(&o, nc, 7)) goto oom;
+            } else {
+                uint32_t isn[] = {6u << 16 | OpFOrdEqual, bcond, isnan, val_id, val_id};
+                uint32_t s1[] = {7u << 16 | OpSelect, vtype, v1, isnan, val_id, zer_c};
+                uint32_t nc[] = {8u << 16 | OpExtInst, vtype, tmp, set, 81, v1, neg_c, pos_c};
+                if (!put_n(&o, isn, 6) || !put_n(&o, s1, 7) || !put_n(&o, nc, 8)) goto oom;
+            }
+            if (site_is_img[si]) {
+                // Patched OpImageWrite: same words but texel id (index 2) replaced with tmp
+                uint32_t iw[8]; uint32_t iwlen = len;
+                for (uint32_t k = 0; k < len; k++) iw[k] = w[i + k];
+                iw[2] = tmp;
+                if (!put_n(&o, iw, iwlen)) goto oom;
+            } else {
+                // Replacement OpStore: OpStore(ptr, tmp)
+                uint32_t st[] = {3u << 16 | OpStore, ptr_or_img_id, tmp};
+                if (!put_n(&o, st, 3)) goto oom;
+            }
+            si++;
+        } else if (!put_n(&o, w + i, len)) goto oom;
+        i += len;
+    }
+    free(sites); free(site_is_img); free(var_ptr); free(var_ncomp); free(var_is_builtin); free(type_ncomp); free(vec_type_id); free(bt_vec); free(id_type);
+    o.w[3] = nb; *out_nw = o.n; *changed = 1;
+    return o.w;
+oom:
+    free(sites); free(site_is_img); free(var_ptr); free(var_ncomp); free(var_is_builtin); free(type_ncomp); free(vec_type_id); free(bt_vec); free(id_type); free(o.w); snprintf(err, errn, "out of memory"); return NULL;
+}
 }

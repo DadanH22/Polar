@@ -342,6 +342,22 @@ static char g_mono_cache_path[1100];
 static vka_gpl_cache_hdr g_mono_hdr;
 static int g_mono_cache_loaded;
 static _Atomic int g_mono_dirty;
+
+// SPIR-V runtime patcher salt mixed into pipeline-cache keys (GPL, delta retype, monolithic) so that
+// a patcher change (e.g. DM_VK_SAFE_FLOAT / DM_VK_SAFE_FDIV) invalidates old unpatched binaries
+// without requiring DM_VK_PCACHE=0. Bump SPV_PATCHER_VERSION when the patcher's rewrite rules change.
+#define SPV_PATCHER_VERSION 1u
+static uint64_t g_spv_cache_salt;
+static uint64_t spv_cache_salt(void) {
+    if (!g_spv_cache_salt) {
+        uint64_t s = SPV_PATCHER_VERSION;
+        s ^= (uint64_t)(!!VKA_ENV("DM_VK_SAFE_FLOAT", 1)) << 1;
+        s ^= (uint64_t)(!!VKA_ENV("DM_VK_SAFE_FDIV", 1)) << 2;
+        s ^= (uint64_t)(!!VKA_ENV("DM_VK_SAFE_RSQT", 1)) << 3;
+        g_spv_cache_salt = s;
+    }
+    return g_spv_cache_salt;
+}
 static _Atomic uint64_t g_mono_cache_bytes, g_mono_made;
 
 static char g_svar_path[1100];
@@ -563,17 +579,18 @@ static void pc_open_once(void) {
         const char *dir = (t && *t) ? t : (home && *home) ? home : NULL;
         if (L && dir && V.vin_dyn) {
             uint64_t lib_hash = vka_shader_lib_id();
+            uint64_t cache_key = lib_hash ^ spv_cache_salt();   // SPIR-V patcher state mixed in so patcher changes invalidate old cache binaries
             int gl_depth = !vka_depth_zero();
             uint32_t total = L->h->entry_count;
             uint32_t shard_count = vka_gpl_shard_count(total);
-            if (vka_gpl_cache_filename(g_gpl_cache_path, sizeof g_gpl_cache_path, dir, DM_GAME_ID, lib_hash, V.props.pipelineCacheUUID) < (int)sizeof g_gpl_cache_path) {
+            if (vka_gpl_cache_filename(g_gpl_cache_path, sizeof g_gpl_cache_path, dir, DM_GAME_ID, cache_key, V.props.pipelineCacheUUID) < (int)sizeof g_gpl_cache_path) {
                 const char *bn = strrchr(g_gpl_cache_path, '/');
                 int pruned = vka_gpl_cache_prune_stale(dir, DM_GAME_ID, bn ? bn + 1 : g_gpl_cache_path);
                 if (pruned > 0) VLOG("gpl cache: pruned %d stale cache file(s) for %s", pruned, DM_GAME_ID);
                 vka_gpl_cache_hdr hdr;
                 const vka_gpl_shard_ent *ro_tab = NULL; void *ro_map = NULL; size_t ro_sz = 0; const char *why = NULL;
                 int loaded_ro = vka_gpl_sharded_open_ro(g_gpl_cache_path, V.props.vendorID, V.props.deviceID, V.props.driverVersion,
-                                                        V.props.pipelineCacheUUID, lib_hash, total, shard_count, gl_depth,
+                                                        V.props.pipelineCacheUUID, cache_key, total, shard_count, gl_depth,
                                                         &hdr, &ro_tab, &ro_map, &ro_sz, &why);
                 if (loaded_ro && (hdr.flags & VKA_GPL_CACHE_F_COMPLETE)) {
                     g_gpl_cache_on = 1;
@@ -591,7 +608,7 @@ static void pc_open_once(void) {
                     int rw_fd = -1;
                     if (tab) {
                         rw_fd = vka_gpl_sharded_open_rw(g_gpl_cache_path, V.props.vendorID, V.props.deviceID, V.props.driverVersion,
-                                                        V.props.pipelineCacheUUID, lib_hash, total, shard_count, gl_depth,
+                                                        V.props.pipelineCacheUUID, cache_key, total, shard_count, gl_depth,
                                                         &hdr, tab, &append_off, &why);
                         if (rw_fd >= 0) {
                             VLOG("gpl cache %s: resuming partial Boot #1 sharded checkpoint (%u / %u shaders across %u shards)",
@@ -607,7 +624,7 @@ static void pc_open_once(void) {
                             hdr.driver_version = V.props.driverVersion;
                             hdr.flags = gl_depth ? VKA_GPL_CACHE_F_GL_DEPTH : 0;
                             memcpy(hdr.pipeline_cache_uuid, V.props.pipelineCacheUUID, VK_UUID_SIZE);
-                            hdr.dmsh_vk_lib_hash = lib_hash;
+                            hdr.dmsh_vk_lib_hash = cache_key;
                             hdr.total_entries = total;
                             rw_fd = vka_gpl_sharded_create(g_gpl_cache_path, &hdr, shard_count, tab, &append_off);
                         }
@@ -618,7 +635,7 @@ static void pc_open_once(void) {
                         pw_load();
                         vka_boot_precompile_run(L, rw_fd, tab, shard_count, append_off);
                         loaded_ro = vka_gpl_sharded_open_ro(g_gpl_cache_path, V.props.vendorID, V.props.deviceID, V.props.driverVersion,
-                                                            V.props.pipelineCacheUUID, lib_hash, total, shard_count, gl_depth,
+                                                            V.props.pipelineCacheUUID, cache_key, total, shard_count, gl_depth,
                                                             &hdr, &ro_tab, &ro_map, &ro_sz, &why);
                         if (loaded_ro) {
                             g_gpl_hdr = hdr;
@@ -633,8 +650,8 @@ static void pc_open_once(void) {
                     free(tab);
                 }
                 if (g_gpl_cache_on) {
-                    vka_retype_variants_startup(L, dir, lib_hash, gl_depth);
-                    mono_cache_startup(dir, lib_hash, gl_depth);
+                    vka_retype_variants_startup(L, dir, cache_key, gl_depth);
+                    mono_cache_startup(dir, cache_key, gl_depth);
                     unf_load();
                     heavy_load();
                     pw_load();
@@ -667,7 +684,7 @@ static void pc_open_once(void) {
         if (n) { memcpy(&hl, data, 4); memcpy(&ver, (uint8_t *)data + 4, 4); memcpy(&vendor, (uint8_t *)data + 8, 4); memcpy(&devid, (uint8_t *)data + 12, 4); memcpy(uuid, (uint8_t *)data + 16, VK_UUID_SIZE);
                  if (hl < 32 || ver != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vendor != V.props.vendorID || devid != V.props.deviceID || memcmp(uuid, V.props.pipelineCacheUUID, VK_UUID_SIZE)) { VLOG("pipeline cache %s is another driver's: started empty", g_pc_path); n = 0; } }
     }
-    g_pc_lib = g_pc_path[0] ? vka_shader_lib_id() : 0;
+    g_pc_lib = g_pc_path[0] ? vka_shader_lib_id() ^ spv_cache_salt() : 0;
     memset(&g_pck, 0, sizeof g_pck);
     if (n && g_pc_lib) {   // the stamp: the library the file was saved with and the shaders it holds
         char sp[1100]; snprintf(sp, sizeof sp, "%s.lib", g_pc_path);
