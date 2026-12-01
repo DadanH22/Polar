@@ -346,7 +346,7 @@ static _Atomic int g_mono_dirty;
 // SPIR-V runtime patcher salt mixed into pipeline-cache keys (GPL, delta retype, monolithic) so that
 // a patcher change (e.g. DM_VK_SAFE_FLOAT / DM_VK_SAFE_FDIV) invalidates old unpatched binaries
 // without requiring DM_VK_PCACHE=0. Bump SPV_PATCHER_VERSION when the patcher's rewrite rules change.
-#define SPV_PATCHER_VERSION 3u
+#define SPV_PATCHER_VERSION 4u
 static uint64_t g_spv_cache_salt;
 static uint64_t spv_cache_salt(void) {
     if (!g_spv_cache_salt) {
