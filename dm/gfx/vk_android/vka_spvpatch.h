@@ -18,6 +18,10 @@ int vka_spv_gs_claim(const uint32_t *w, size_t nw, uint32_t binding, uint32_t **
 uint32_t *vka_spv_fout_retype(const uint32_t *w, size_t nw, uint32_t umask, uint32_t smask, size_t *out_nw, char *err, size_t errn);
 // A pixel shader writing outputs at Location 0 and Location 1 rewritten for dual-source blending: Location 1 -> Location 0, Index 1. Malloc'd (*out_nw words), or NULL with err.
 uint32_t *vka_spv_dual_src(const uint32_t *w, size_t nw, size_t *out_nw, char *err, size_t errn);
+// Virtual-pool SSBO software page table (BDA): rewrites BufferBlock uint[] SSBOs at set 0 bindings base + b (bit b in ssbo_mask) to look up a 64 KiB-page
+// uint64_t VkDeviceAddress table bound in the same SSBO slot (clamped to the trailing sink entry via OpArrayLength) and access via PhysicalStorageBuffer64.
+// Malloc'd (*out_nw words), or NULL with err if unsupported or none matched.
+uint32_t *vka_spv_vpool_ssbo(const uint32_t *w, size_t nw, uint32_t base, uint64_t ssbo_mask, size_t *out_nw, char *err, size_t errn);
 // A compute-like module's specialization constants made plain constants, SpecId spec_id taking value, when it reads a subgroup lane built-in (Qualcomm's driver reads the
 // lane as 0 in such a module that has any specialization constant): malloc'd (*out_nw words), NULL when there is nothing to do or it cannot (vka_spvpatch.c)
 uint32_t *vka_spv_spec_freeze(const uint32_t *w, size_t nw, uint32_t spec_id, uint32_t value, size_t *out_nw);

@@ -213,7 +213,8 @@ typedef struct { uint64_t addr, bytes, last, copied_frame, hash, last_copied, sr
 static timg g_i[NIMG]; static _Atomic int g_ni, g_nsparse;
 static uint64_t g_tb_phys_alias, g_tb_last_fr;
 static void tbuf_sparse_diag_locked(void) {
-    if (!atomic_load_explicit(&g_nsparse, memory_order_relaxed)) return;
+    static int on = -1; if (on < 0) on = VKA_ENV("DM_VK_VPOOL_DIAG", 0) != 0;
+    if (!on || !atomic_load_explicit(&g_nsparse, memory_order_relaxed)) return;
     uint64_t fr = vka_frame();
     if (!g_tb_last_fr) { g_tb_last_fr = fr ? fr : 1; return; }
     if (fr < g_tb_last_fr + 300) return;
@@ -267,7 +268,9 @@ void vka_tbuf_wrote(uint64_t addr, uint64_t n) {
     if (atomic_load_explicit(&g_nsparse, memory_order_relaxed)) {
         ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
         for (int i = 0; i < ni; i++) if (g_i[i].sparse && !(addr < g_i[i].addr + g_i[i].bytes && g_i[i].addr < addr + n)) {
-            if (vka_vmap_overlaps_phys(addr, n, g_i[i].addr, g_i[i].addr + g_i[i].bytes)) g_tb_phys_alias++;
+            if (vka_vmap_overlaps_phys(addr, n, g_i[i].addr, g_i[i].addr + g_i[i].bytes)) {
+                g_i[i].dirty = 1; g_i[i].hash_ok = 0; hit = 1; g_tb_phys_alias++;
+            }
         }
     }
     if (g_tc_hi && addr < g_tc_hi && g_tc_lo < addr + n) {
@@ -369,7 +372,8 @@ int vka_tbuf_pending(int id, uint8_t dim) {
     pthread_mutex_lock(&g_mu);
     timg *x = img_find(&t, is2d, vfmt);
     if (!x) { pthread_mutex_unlock(&g_mu); return 1; }
-    if (x->copied_frame == fr && !x->dirty) {
+    if ((x->copied_frame == fr || (x->sparse && x->copied_frame)) && !x->dirty) {
+        if (x->sparse) x->copied_frame = fr;
         pthread_mutex_unlock(&g_mu);
         *pm = (tpm_ent){id, mode, dim, ver, fr, wgen};
         return 0;
@@ -403,7 +407,7 @@ void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
     pthread_mutex_lock(&g_mu);
     timg *x = img_find(&t, is2d, vfmt); if (!x) x = img_make(&t, is2d, vfmt);
     uint64_t fr = vka_frame();
-    if (!x || (x->copied_frame == fr && !x->dirty)) { pthread_mutex_unlock(&g_mu); return; }
+    if (!x || ((x->copied_frame == fr || (x->sparse && x->copied_frame)) && !x->dirty)) { pthread_mutex_unlock(&g_mu); return; }
     uint64_t n = is2d ? t.elems : x->w, bytes = n * t.f.bpb;
     VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0;
     if (vka_addr_run(t.addr, bytes, &buf, &off) == bytes) {

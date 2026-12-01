@@ -973,7 +973,8 @@ void vka_pso_waits(uint64_t *save_ns, uint64_t *pw_wait_ns) { if (save_ns) *save
 // The map's value: the monolithic pipeline and/or the fast-linked hybrid stand-in, and whether a thread is still making it (busy: the frame path
 // waits for that thread instead of making it a second time). p_mono is published atomically once the background optimizer builds the 1-set monolithic twin
 typedef struct gval { VkPipeline p_mono, p_hybrid; uint8_t busy, pw; pid_t tid; } gval;   // pw, tid: a prewarm thread is making it (busy), that thread (busy_wait)
-typedef struct { vka_shader *sh[VKA_NSTAGE]; VkPipelineLayout layout; vka_gkey k; } gkey_full;   // (sh[5], compute, stays NULL)
+typedef struct { vka_shader *sh[VKA_NSTAGE]; VkPipelineLayout layout; uint64_t vp_ssbo[5]; vka_gkey k; } gkey_full;   // (sh[5], compute, stays NULL)
+static _Thread_local uint64_t t_vp_ssbo[5];   // active BDA virtual-pool SSBO masks for synchronous monolithic vka_gfx_pipeline_vp builds
 static kmap g_gfx = {.klen = sizeof(gkey_full)};
 static pthread_cond_t g_busy_cv = PTHREAD_COND_INITIALIZER;
 // The create info of a graphics pipeline, built in place (its members point at one another): the whole pipeline and each stage library take their parts from it
@@ -1055,12 +1056,13 @@ static int pstate_fill_ex(pstate *P, vka_shader *const sh_in[VKA_NSTAGE], const 
         if (frz) mod = frz;
         // Float textures and images bound to integer texture views (vka_draw.c tex_masks): the module above with them retyped (vka_shader_tex_module); not with the geometry claim
         int rg = vka_shader_tex_range(s);
-        if (rg >= 0 && rg < 5 && (k->tex_u[rg] | k->tex_s[rg])) {
+        uint64_t vps = (rg >= 0 && rg < 5) ? t_vp_ssbo[rg] : 0;
+        if (rg >= 0 && rg < 5 && (k->tex_u[rg] | k->tex_s[rg] | vps)) {
             vka_texmod_key tk = {fs ? (k->fs_variant == VKA_FS_RETYPE ? DMSH_VK_MOD_BASE : k->fs_variant) : DMSH_VK_MOD_BASE, order[i] == 0 ? k->vin_u : 0, order[i] == 0 ? k->vin_s : 0,
-                                 fu, fsm, frz ? gl : -1, k->tex_u[rg], k->tex_s[rg]};
+                                 fu, fsm, frz ? gl : -1, k->tex_u[rg], k->tex_s[rg], vps};
             VkShaderModule t = order[i] == 2 && k->gs_fx ? VK_NULL_HANDLE : vka_shader_tex_module(s, &tk);
             if (t) mod = t;
-            else VRED_ONCE("%016llx: a stage module with its textures retyped was not made: its integer texture views are read as floats", (unsigned long long)s->key);
+            else VRED_ONCE("%016llx: a stage module with its textures/vpool-SSBOs patched was not made: falling back", (unsigned long long)s->key);
         }
         // A pixel module that reports its pool reads was given early depth tests where they give the late ones' result; alpha to coverage, or its alpha test on, takes the
         // twin without them (vka_shader.c "Texture pool reads")
@@ -3341,6 +3343,57 @@ VkPipeline vka_gfx_pipeline_ex(vka_shader *const sh[VKA_NSTAGE], const vka_layou
     memcpy(&last, &fk, len); last_g = g;
     return gval_use_ex(g, sh, lay_mono, out_hybrid, out_lay);
 }
+VkPipeline vka_gfx_pipeline_vp(vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay_mono, const vka_gkey *k, uint64_t vp_ssbo[5], int *out_hybrid, vka_layout *out_lay) {
+    uint64_t any = vp_ssbo[0] | vp_ssbo[1] | vp_ssbo[2] | vp_ssbo[3] | vp_ssbo[4];
+    if (!any) return vka_gfx_pipeline_ex(sh, lay_mono, k, out_hybrid, out_lay);
+    // Pre-verify each stage's vka_spv_vpool_ssbo() module (cached in s->tex): if any stage bails out on an unsupported
+    // pattern, clear its bit in vp_ssbo[] BEFORE keying so the pipeline and descriptor binding always agree 100%.
+    if (V.gpl_indep) vka_shader_mono_scope(1);
+    for (int st = 0; st < 5; st++) {
+        vka_shader *s = sh[st]; if (!s) continue;
+        if (V.gpl_indep) { vka_shader *mp = vka_shader_mono_peer(s); if (mp) s = mp; }
+        int rg = vka_shader_tex_range(s);
+        if (rg < 0 || rg >= 5 || !vp_ssbo[rg]) continue;
+        int fs = (st == 1);
+        uint32_t fu = 0, fsm = 0; if (fs && k->fs_variant == VKA_FS_RETYPE) fout_masks(s, k, &fu, &fsm);
+        vka_texmod_key tk = {fs ? (k->fs_variant == VKA_FS_RETYPE ? DMSH_VK_MOD_BASE : k->fs_variant) : DMSH_VK_MOD_BASE,
+                             st == 0 ? k->vin_u : 0, st == 0 ? k->vin_s : 0, fu, fsm, -1, k->tex_u[rg], k->tex_s[rg], vp_ssbo[rg]};
+        if (!vka_shader_tex_module(s, &tk)) vp_ssbo[rg] = 0;
+    }
+    if (V.gpl_indep) vka_shader_mono_scope(0);
+    any = vp_ssbo[0] | vp_ssbo[1] | vp_ssbo[2] | vp_ssbo[3] | vp_ssbo[4];
+    if (!any) return vka_gfx_pipeline_ex(sh, lay_mono, k, out_hybrid, out_lay);
+    gkey_full fk;
+    size_t len = k->vin_static ? sizeof fk : offsetof(gkey_full, k.va);
+    memset(&fk, 0, len);
+    memcpy(fk.sh, sh, sizeof fk.sh); fk.layout = lay_mono->layout; memcpy(fk.vp_ssbo, vp_ssbo, sizeof fk.vp_ssbo);
+    memcpy(&fk.k, k, len - offsetof(gkey_full, k));
+    uint64_t h = fnv(&fk, len, 1469598103934665603ull);
+    pthread_mutex_lock(&g_mu);
+    gval *g = km_get(&g_gfx, &fk, h);
+    if (g) {
+        if (g->busy) busy_wait(g);
+        pthread_mutex_unlock(&g_mu);
+        return gval_use_ex(g, sh, lay_mono, out_hybrid, out_lay);
+    }
+    g = calloc(1, sizeof *g); g->busy = 1; km_put(&g_gfx, &fk, h, g);
+    pthread_mutex_unlock(&g_mu);
+    pc_open();
+    pstate *P = calloc(1, sizeof *P);
+    VkPipeline p = VK_NULL_HANDLE;
+    if (P) {
+        memcpy(t_vp_ssbo, vp_ssbo, sizeof t_vp_ssbo);
+        if (pstate_fill_ex(P, sh, lay_mono, k, 1)) p = full_pipeline(P, sh, " (vpool-ssbo)");
+        memset(t_vp_ssbo, 0, sizeof t_vp_ssbo);
+        free(P);
+    }
+    pthread_mutex_lock(&g_mu);
+    __atomic_store_n(&g->p_mono, p, __ATOMIC_RELEASE);
+    __atomic_store_n(&g->busy, 0, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&g_busy_cv);
+    pthread_mutex_unlock(&g_mu);
+    return gval_use_ex(g, sh, lay_mono, out_hybrid, out_lay);
+}
 VkPipeline vka_gfx_pipeline(vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k) {
     int hy = 0; vka_layout out_lay, mlay;
     if (V.gpl_indep && lay && lay->indep && vka_layout_mono_of(sh, &mlay)) lay = &mlay;
@@ -3348,7 +3401,7 @@ VkPipeline vka_gfx_pipeline(vka_shader *const sh[VKA_NSTAGE], const vka_layout *
 }
 
 // ---------- Compute pipelines ----------
-typedef struct { vka_shader *cs; VkPipelineLayout layout; uint64_t umask, smask; } ckey;   // masks: storage images retyped for integer textures (vka_shader_img_module)
+typedef struct { vka_shader *cs; VkPipelineLayout layout; uint64_t umask, smask, vp_ssbo; } ckey;   // masks: storage images retyped for integer textures / BDA virtual-pool SSBOs
 static kmap g_cs = {.klen = sizeof(ckey)};
 // DM_VK_CS_ASYNC (live; default 1, effective only with DM_VK_PSO_ASYNC threads; 0 = the frame waits): a compute pipeline a dispatch needs and the map lacks is made on the
 // asynchronous threads (as_main, the graphics misses' queue and its order: least predicted cost first, a .heavy shader last, DM_VK_PSO_ORDER), its dispatches skipped until
@@ -3505,4 +3558,22 @@ static void cs_build(gval *g, vka_shader *cs, const vka_layout *lay, VkShaderMod
 VkPipeline vka_cs_pipeline(vka_shader *cs, const vka_layout *lay) { int made; return cs_obtain(cs, lay, 0, &made, 0, 0, 0); }
 VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay) { int made; return cs_obtain(cs, lay, 0, &made, 0, 0, 1); }
 VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask) { int made; return cs_obtain(cs, lay, 0, &made, umask, smask, 1); }
+VkPipeline vka_cs_pipeline_vp(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask, uint64_t *vp_ssbo) {
+    if (!vp_ssbo || !*vp_ssbo) return (umask | smask) ? vka_cs_pipeline_img(cs, lay, umask, smask) : vka_cs_pipeline_frame(cs, lay);
+    vka_pso_wait = 0;
+    VkShaderModule csm = vka_shader_cs_vp_module(cs, umask, smask, *vp_ssbo);
+    if (!csm) { *vp_ssbo = 0; return (umask | smask) ? vka_cs_pipeline_img(cs, lay, umask, smask) : vka_cs_pipeline_frame(cs, lay); }
+    ckey k; memset(&k, 0, sizeof k); k.cs = cs; k.layout = lay->layout; k.umask = umask; k.smask = smask; k.vp_ssbo = *vp_ssbo;
+    uint64_t h = fnv(&k, sizeof k, 1469598103934665603ull);
+    pthread_mutex_lock(&g_mu);
+    gval *g = km_get(&g_cs, &k, h);
+    if (g) {
+        if (g->busy) busy_wait(g);
+        VkPipeline p = g->p_mono; pthread_mutex_unlock(&g_mu); return p;
+    }
+    g = calloc(1, sizeof *g); g->busy = 1; km_put(&g_cs, &k, h, g);
+    pthread_mutex_unlock(&g_mu);
+    cs_build(g, cs, lay, csm, umask, smask, 1, 0);   // prewarm=1 avoids recording vp_ssbo pipeline into on-disk prewarm list
+    return __atomic_load_n(&g->p_mono, __ATOMIC_ACQUIRE);
+}
 #endif

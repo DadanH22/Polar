@@ -1001,26 +1001,91 @@ int vka_vmap_overlaps_phys(uint64_t paddr, uint64_t plen, uint64_t vlo, uint64_t
     pthread_rwlock_unlock(&g_rw);
     return hit;
 }
+int vka_vmap_range_info(uint64_t addr, uint64_t limit, uint64_t *max_end, uint64_t *mapped_bytes, uint32_t *nruns) {
+    if (!limit || !atomic_load_explicit(&g_nvm_a, memory_order_relaxed)) return 0;
+    uint64_t end = addr + limit; if (end < addr) end = UINT64_MAX;
+    uint64_t hi = addr, mb = 0; uint32_t nr = 0;
+    pthread_rwlock_rdlock(&g_rw);
+    int vi = vm_find((uintptr_t)addr);
+    if (vi < 0 || g_vm[vi].vhi <= addr) vi++;
+    for (; vi < g_nvm && g_vm[vi].vlo < end; vi++) {
+        uint64_t a = addr > g_vm[vi].vlo ? addr : g_vm[vi].vlo;
+        uint64_t b = end < g_vm[vi].vhi ? end : g_vm[vi].vhi;
+        if (b <= a) continue;
+        uintptr_t pa = g_vm[vi].plo + (uintptr_t)(a - g_vm[vi].vlo);
+        uintptr_t pb = pa + (uintptr_t)(b - a);
+        int pi = sg_find(pa);
+        if (pi < 0 || g_sg[pi].hi <= pa) pi++;
+        for (; pi < g_nsg && g_sg[pi].lo < pb; pi++) {
+            uintptr_t p0 = pa > g_sg[pi].lo ? pa : g_sg[pi].lo;
+            uintptr_t p1 = pb < g_sg[pi].hi ? pb : g_sg[pi].hi;
+            if (p1 <= p0) continue;
+            uint64_t v1 = g_vm[vi].vlo + (uint64_t)(p1 - g_vm[vi].plo);
+            if (v1 > hi) hi = v1;
+            mb += (uint64_t)(p1 - p0);
+            nr++;
+        }
+    }
+    pthread_rwlock_unlock(&g_rw);
+    if (max_end) *max_end = hi;
+    if (mapped_bytes) *mapped_bytes = mb;
+    if (nruns) *nruns = nr;
+    return nr > 0;
+}
+uint32_t vka_vmap_fill_pt(uint64_t addr, uint64_t size, uint64_t sink_bda, uint64_t *pt, uint32_t max_entries) {
+    if (!size || max_entries < 2 || !sink_bda) return 0;
+    uint64_t np64 = (size + 0xFFFFull) >> 16;
+    if (np64 > (uint64_t)(max_entries - 1)) np64 = (uint64_t)(max_entries - 1);
+    uint32_t np = (uint32_t)np64;
+    for (uint32_t i = 0; i <= np; i++) pt[i] = sink_bda;   // all pages + trailing sentinel default to 64 KiB zero sink
+    if (!atomic_load_explicit(&g_nvm_a, memory_order_relaxed)) return np + 1;
+    uint64_t end = addr + ((uint64_t)np << 16);
+    pthread_rwlock_rdlock(&g_rw);
+    int vi = vm_find((uintptr_t)addr);
+    if (vi < 0 || g_vm[vi].vhi <= addr) vi++;
+    for (; vi < g_nvm && g_vm[vi].vlo < end; vi++) {
+        uint64_t a = addr > g_vm[vi].vlo ? addr : g_vm[vi].vlo;
+        uint64_t b = end < g_vm[vi].vhi ? end : g_vm[vi].vhi;
+        if (b <= a) continue;
+        uint64_t rel = a - addr;
+        uint64_t p0 = (rel + 0xFFFFull) >> 16;   // first 64 KiB page starting at or after a
+        for (uint64_t p = p0; p < np; p++) {
+            uint64_t va = addr + (p << 16);
+            if (va + 0x10000ull > b) break;
+            uintptr_t pa = g_vm[vi].plo + (uintptr_t)(va - g_vm[vi].vlo);
+            int pi = sg_find(pa);
+            if (pi >= 0 && g_sg[pi].bda && pa >= g_sg[pi].lo && pa + 0x10000ull <= g_sg[pi].hi)
+                pt[p] = g_sg[pi].bda + (uint64_t)(pa - g_sg[pi].lo);
+        }
+    }
+    pthread_rwlock_unlock(&g_rw);
+    return np + 1;
+}
 
-// Raw global memory's sink (dmsh_abi.h DMSH_GMEM_MAP_*, entry 0's words 6 and 7; vk_android_spv.py gmem_sink): the device address of a buffer of its own that the library's
-// branchless helpers load from and store to when an address lies in no pool, so such an access touches no guest memory (the translator's helpers skipped it in a branch).
-// The buffer is 16 KiB, the sink the 8 KiB-aligned address in it. Made once; 0 without buffer device addresses or when it could not be made (logged)
+// Raw global memory's sink (dmsh_abi.h DMSH_GMEM_MAP_*, entry 0's words 6 and 7; vk_android_spv.py gmem_sink) and virtual-pool SSBO OOB/hole sink:
+// 64 KiB zeroed bytes starting at the 8 KiB-aligned sink address so sink_bda + ((idx & 0x3FFF) << 2) can never fault out of bounds. Made once; 0 without BDA
 uint64_t vka_mem_sink(void) {
     static uint64_t bda; static int tried;
     if (tried || !V.bda) return bda;
     tried = 1;
     VkBuffer b; VkDeviceMemory mem; VkMemoryRequirements mr;
-    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 2 * VKA_GMEM_SINK_ALIGN, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT};
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = VKA_GMEM_SINK_ALIGN + 65536u, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT};
     if (vk.vkCreateBuffer(V.dev, &bi, NULL, &b)) { VRED("raw global memory sink: vkCreateBuffer failed"); return 0; }
     vk.vkGetBufferMemoryRequirements(V.dev, b, &mr);
-    uint32_t t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    uint32_t t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+    int host_vis = (t != UINT32_MAX);
+    if (!host_vis) t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
     if (t == UINT32_MAX) t = vka_mem_type(mr.memoryTypeBits, 0, 0);
     VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &af, .allocationSize = mr.size, .memoryTypeIndex = t};
     if (t == UINT32_MAX || vk.vkAllocateMemory(V.dev, &ai, NULL, &mem)) { VRED("raw global memory sink: no memory"); vk.vkDestroyBuffer(V.dev, b, NULL); return 0; }
+    if (host_vis) {
+        void *p = NULL;
+        if (!vk.vkMapMemory(V.dev, mem, 0, mr.size, 0, &p) && p) { memset(p, 0, (size_t)mr.size); vk.vkUnmapMemory(V.dev, mem); }
+    }
     vk.vkBindBufferMemory(V.dev, b, mem, 0);
     VkBufferDeviceAddressInfo bdi = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = b};
-    bda = vka_gmem_sink_at(vk.vkGetBufferDeviceAddress(V.dev, &bdi));   // 8 KiB aligned inside the buffer: its low word never reads as a hint (vka_gmem.h)
+    bda = vka_gmem_sink_at(vk.vkGetBufferDeviceAddress(V.dev, &bdi));   // 8 KiB aligned inside the buffer, with >= 64 KiB zeroed bytes following it
     return bda;   // (kept for the process's life)
 }
 
@@ -1304,6 +1369,7 @@ void mtl_vpool_map(uint64_t vaddr, uint64_t paddr, uint64_t size) {
     vm_set_locked((uintptr_t)vaddr, (uintptr_t)(vaddr + size), (uintptr_t)paddr);
     pthread_rwlock_unlock(&g_rw);
     vka_tbuf_vmap(vaddr, size, paddr == 0);
+    vka_ib_vmap(vaddr, size);
 }
 static void lazy_release_note(uintptr_t lo, uintptr_t hi) {
     pthread_mutex_lock(&g_pmu);   // pools not placed yet (DM_VK_PLACE_LAZY) over the range: their storage leaves the guest too

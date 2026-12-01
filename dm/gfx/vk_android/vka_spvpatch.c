@@ -2577,3 +2577,265 @@ fail:
     free(is_out); free(has_loc); free(has_idx); free(loc); free(o.w);
     return NULL;
 }
+
+// vka_spv_vpool_ssbo: rewrite BufferBlock uint[] SSBOs at set 0 bindings base + b (bit b in ssbo_mask) to treat the bound
+// SSBO as a 64 KiB-page uint64_t VkDeviceAddress table (with a trailing 64 KiB zero-sink sentinel) and load/store/atomic
+// directly into the physical 4 MiB VkBuffers via PhysicalStorageBuffer64.
+uint32_t *vka_spv_vpool_ssbo(const uint32_t *w, size_t nw, uint32_t base, uint64_t ssbo_mask, size_t *out_nw, char *err, size_t errn) {
+    enum {
+        OpExt = 10, OpExtImp = 11, OpMemModel = 14, OpCap = 17, OpTypeBool_ = 20, OpTypeRuntimeArr = 29, OpTypeStruct_ = 30,
+        OpConst = 43, OpFnCall = 57, OpStore_ = 62, OpCopyMem = 63, OpArrLen = 68, OpUConv = 113, OpConvUToPtr = 120,
+        OpIAdd_ = 128, OpISub_ = 130, OpSelect_ = 169, OpULt = 176, OpShrL = 194, OpShl = 196, OpBitOr = 197, OpBitAnd = 199,
+        OpPhi_ = 245,
+        CapInt64 = 11, CapPSB = 5347, AddrPSB64 = 5348, SCUniform_ = 2, SCPSB = 5349,
+        DecBufBlock = 3, DecBind = 33, DecSet = 34,
+    };
+    if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
+    if (!ssbo_mask) { snprintf(err, errn, "empty ssbo_mask"); return NULL; }
+    uint32_t bound = w[3];
+    uint8_t *is_bblock = calloc(bound, 1), *is_mask_var = calloc(bound, 1), *is_ac_ptr = calloc(bound, 1), *is_u32_id = calloc(bound, 1);
+    uint32_t *dset = calloc(bound, 4), *dbind = calloc(bound, 4), *ptee = calloc(bound, 4), *st_m0 = calloc(bound, 4);
+    uint32_t *rta_elem = calloc(bound, 4), *var_type = calloc(bound, 4), *id_ty = calloc(bound, 4);
+    vec_t o = {0};
+    if (!is_bblock || !is_mask_var || !is_ac_ptr || !is_u32_id || !dset || !dbind || !ptee || !st_m0 || !rta_elem || !var_type || !id_ty) {
+        snprintf(err, errn, "out of memory"); goto fail;
+    }
+    for (uint32_t i = 0; i < bound; i++) { dset[i] = ~0u; dbind[i] = ~0u; }
+    int has_cap_i64 = 0, has_cap_psb = 0, has_ext_psb = 0;
+    size_t last_cap = 5, mem_model_at = 0, first_fn = nw;
+    uint32_t t_bool = 0, t_u32 = 0, t_u64 = 0, p_unif_u32 = 0, p_psb_u32 = 0;
+    uint32_t c_u32_0 = 0, c_u32_1 = 0, c_u32_2 = 0, c_u32_14 = 0, c_u32_3fff = 0, c_u64_32 = 0;
+
+    // Pass 1: inspect header, types, constants, masked SSBO variables, and validate all uses
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) { snprintf(err, errn, "bad instruction at word %zu", i); goto fail; }
+        if (op == OpCap && len >= 2) {
+            last_cap = i + len;
+            if (w[i + 1] == CapInt64) has_cap_i64 = 1;
+            else if (w[i + 1] == CapPSB) has_cap_psb = 1;
+        } else if (op == OpExt && len >= 2) {
+            if (!strcmp((const char *)&w[i + 1], "SPV_KHR_physical_storage_buffer")) has_ext_psb = 1;
+        } else if (op == OpMemModel && len >= 3) {
+            mem_model_at = i;
+        } else if (op == OpDecorate && len >= 3 && w[i + 1] < bound) {
+            if (w[i + 2] == DecBufBlock) is_bblock[w[i + 1]] = 1;
+            else if (w[i + 2] == DecSet && len >= 4) dset[w[i + 1]] = w[i + 3];
+            else if (w[i + 2] == DecBind && len >= 4) dbind[w[i + 1]] = w[i + 3];
+        } else if (op == OpTypeBool_ && len >= 2 && w[i + 1] < bound) {
+            t_bool = w[i + 1];
+        } else if (op == OpTypeInt && len >= 4 && w[i + 1] < bound) {
+            if (w[i + 2] == 32 && w[i + 3] == 0) t_u32 = w[i + 1];
+            else if (w[i + 2] == 64 && w[i + 3] == 0) t_u64 = w[i + 1];
+        } else if (op == OpTypeRuntimeArr && len >= 3 && w[i + 1] < bound) {
+            rta_elem[w[i + 1]] = w[i + 2];
+        } else if (op == OpTypeStruct_ && len >= 3 && w[i + 1] < bound) {
+            st_m0[w[i + 1]] = w[i + 2];
+        } else if (op == OpTypePointer && len >= 4 && w[i + 1] < bound) {
+            ptee[w[i + 1]] = w[i + 3];
+            if (w[i + 2] == SCUniform_ && w[i + 3] == t_u32 && t_u32) p_unif_u32 = w[i + 1];
+            if (w[i + 2] == SCPSB && w[i + 3] == t_u32 && t_u32) p_psb_u32 = w[i + 1];
+        } else if (op == OpConst && len >= 4 && w[i + 2] < bound) {
+            if (w[i + 1] == t_u32 && t_u32) {
+                uint32_t v = w[i + 3];
+                if (v == 0) c_u32_0 = w[i + 2];
+                else if (v == 1) c_u32_1 = w[i + 2];
+                else if (v == 2) c_u32_2 = w[i + 2];
+                else if (v == 14) c_u32_14 = w[i + 2];
+                else if (v == 0x3FFFu) c_u32_3fff = w[i + 2];
+            } else if (w[i + 1] == t_u64 && t_u64 && len >= 5 && w[i + 3] == 32 && w[i + 4] == 0) {
+                c_u64_32 = w[i + 2];
+            }
+            id_ty[w[i + 2]] = w[i + 1];
+        } else if (op == OpVariable && len >= 4 && w[i + 2] < bound && i < first_fn) {
+            var_type[w[i + 2]] = w[i + 1];
+            id_ty[w[i + 2]] = w[i + 1];
+            if (w[i + 3] == SCUniform_ && dset[w[i + 2]] == 0 && dbind[w[i + 2]] >= base && dbind[w[i + 2]] < base + 64) {
+                uint32_t b = dbind[w[i + 2]] - base;
+                if ((ssbo_mask >> b) & 1ull) {
+                    uint32_t st = w[i + 1] < bound ? ptee[w[i + 1]] : 0;
+                    uint32_t rta = st < bound ? st_m0[st] : 0;
+                    uint32_t el = rta < bound ? rta_elem[rta] : 0;
+                    if (!st || !is_bblock[st] || !rta || !el || el != t_u32) {
+                        snprintf(err, errn, "SSBO binding %u is not BufferBlock{uint[]}", dbind[w[i + 2]]);
+                        goto fail;
+                    }
+                    is_mask_var[w[i + 2]] = 1;
+                }
+            }
+        } else if (op == OpFunction && first_fn == nw) {
+            first_fn = i;
+        }
+        // Track result types inside functions for index signedness check (res_type at w[i+1], res_id at w[i+2] for most typed ops)
+        if (first_fn != nw && len >= 3 && w[i + 1] < bound && w[i + 2] < bound &&
+            op != OpStore_ && op != OpCopyMem && op != OpDecorate && op != OpMemberDecorate && op != OpName && op != OpMemberName) {
+            if (w[i + 1] == t_u32 && t_u32) is_u32_id[w[i + 2]] = 1;
+        }
+        i += len;
+    }
+    if (!mem_model_at) { snprintf(err, errn, "missing OpMemoryModel"); goto fail; }
+    int nvars = 0;
+    for (uint32_t id = 1; id < bound; id++) if (is_mask_var[id]) nvars++;
+    if (!nvars) { snprintf(err, errn, "no matching SSBO variables for mask %#llx", (unsigned long long)ssbo_mask); goto fail; }
+    if (!t_u32) { snprintf(err, errn, "missing uint32 type"); goto fail; }
+
+    // Pass 1b: validate all accesses and pointer uses inside functions
+    int nac = 0;
+    for (size_t i = first_fn; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4 && w[i + 3] < bound) {
+            if (is_mask_var[w[i + 3]]) {
+                if (len != 6 || w[i + 2] >= bound) { snprintf(err, errn, "unsupported SSBO access chain len=%u", len); goto fail; }
+                is_ac_ptr[w[i + 2]] = 1;
+                if (!p_unif_u32) p_unif_u32 = w[i + 1];
+                nac++;
+            } else if (is_ac_ptr[w[i + 3]]) {
+                snprintf(err, errn, "chained access into rewritten SSBO pointer"); goto fail;
+            }
+        } else if (op == OpArrLen && len >= 4 && w[i + 3] < bound && is_mask_var[w[i + 3]]) {
+            snprintf(err, errn, "OpArrayLength on virtual-pool SSBO not supported"); goto fail;
+        } else if (op == OpFnCall) {
+            for (uint32_t k = 4; k < len; k++) if (w[i + k] < bound && (is_mask_var[w[i + k]] || is_ac_ptr[w[i + k]])) {
+                snprintf(err, errn, "SSBO passed to OpFunctionCall"); goto fail;
+            }
+        } else if (op == OpPhi_) {
+            for (uint32_t k = 3; k < len; k += 2) if (w[i + k] < bound && is_ac_ptr[w[i + k]]) {
+                snprintf(err, errn, "SSBO pointer in OpPhi"); goto fail;
+            }
+        } else if (op == OpCopyMem && len >= 3 && ((w[i + 1] < bound && is_ac_ptr[w[i + 1]]) || (w[i + 2] < bound && is_ac_ptr[w[i + 2]]))) {
+            snprintf(err, errn, "OpCopyMemory on SSBO pointer"); goto fail;
+        }
+        i += len;
+    }
+    if (!nac) { snprintf(err, errn, "no SSBO access chains found"); goto fail; }
+
+    // Allocate IDs for any missing types / constants
+    uint32_t nb = bound;
+    uint32_t mk_bool = 0, mk_u64 = 0, mk_p_unif = 0, mk_p_psb = 0;
+    uint32_t mk_c0 = 0, mk_c1 = 0, mk_c2 = 0, mk_c14 = 0, mk_c3fff = 0, mk_c64_32 = 0;
+    if (!t_bool) t_bool = mk_bool = nb++;
+    if (!t_u64) t_u64 = mk_u64 = nb++;
+    if (!p_unif_u32) p_unif_u32 = mk_p_unif = nb++;
+    if (!p_psb_u32) p_psb_u32 = mk_p_psb = nb++;
+    if (!c_u32_0) c_u32_0 = mk_c0 = nb++;
+    if (!c_u32_1) c_u32_1 = mk_c1 = nb++;
+    if (!c_u32_2) c_u32_2 = mk_c2 = nb++;
+    if (!c_u32_14) c_u32_14 = mk_c14 = nb++;
+    if (!c_u32_3fff) c_u32_3fff = mk_c3fff = nb++;
+    if (!c_u64_32) c_u64_32 = mk_c64_32 = nb++;
+
+    // Pass 2: emit rewritten SPIR-V
+    if (!put_n(&o, w, 5)) { snprintf(err, errn, "out of memory"); goto fail; }
+    int ext_emitted = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (i == last_cap) {
+            if (!has_cap_i64) { uint32_t x[2] = {2u << 16 | OpCap, CapInt64}; if (!put_n(&o, x, 2)) goto oom; }
+            if (!has_cap_psb) { uint32_t x[2] = {2u << 16 | OpCap, CapPSB}; if (!put_n(&o, x, 2)) goto oom; }
+        }
+        if (!ext_emitted && (op == OpExtImp || op == OpMemModel)) {
+            ext_emitted = 1;
+            if (!has_ext_psb) {
+                static const char ext_name[] = "SPV_KHR_physical_storage_buffer";
+                uint32_t x[9] = {9u << 16 | OpExt, 0};
+                memcpy(&x[1], ext_name, sizeof ext_name);
+                if (!put_n(&o, x, 9)) goto oom;
+            }
+        }
+        if (i == first_fn) {
+            if (mk_bool) { uint32_t x[2] = {2u << 16 | OpTypeBool_, mk_bool}; if (!put_n(&o, x, 2)) goto oom; }
+            if (mk_u64) { uint32_t x[4] = {4u << 16 | OpTypeInt, mk_u64, 64, 0}; if (!put_n(&o, x, 4)) goto oom; }
+            if (mk_p_unif) { uint32_t x[4] = {4u << 16 | OpTypePointer, mk_p_unif, SCUniform_, t_u32}; if (!put_n(&o, x, 4)) goto oom; }
+            if (mk_p_psb) { uint32_t x[4] = {4u << 16 | OpTypePointer, mk_p_psb, SCPSB, t_u32}; if (!put_n(&o, x, 4)) goto oom; }
+            if (mk_c0) { uint32_t x[4] = {4u << 16 | OpConst, t_u32, mk_c0, 0}; if (!put_n(&o, x, 4)) goto oom; }
+            if (mk_c1) { uint32_t x[4] = {4u << 16 | OpConst, t_u32, mk_c1, 1}; if (!put_n(&o, x, 4)) goto oom; }
+            if (mk_c2) { uint32_t x[4] = {4u << 16 | OpConst, t_u32, mk_c2, 2}; if (!put_n(&o, x, 4)) goto oom; }
+            if (mk_c14) { uint32_t x[4] = {4u << 16 | OpConst, t_u32, mk_c14, 14}; if (!put_n(&o, x, 4)) goto oom; }
+            if (mk_c3fff) { uint32_t x[4] = {4u << 16 | OpConst, t_u32, mk_c3fff, 0x3FFFu}; if (!put_n(&o, x, 4)) goto oom; }
+            if (mk_c64_32) { uint32_t x[5] = {5u << 16 | OpConst, t_u64, mk_c64_32, 32, 0}; if (!put_n(&o, x, 5)) goto oom; }
+        }
+        if (i == mem_model_at) {
+            uint32_t x[3] = {3u << 16 | OpMemModel, AddrPSB64, w[i + 2]};
+            if (!put_n(&o, x, 3)) goto oom;
+            i += len; continue;
+        }
+        if (i >= first_fn && (op == OpAccessChain || op == OpInBoundsAccessChain) && len == 6 && w[i + 3] < bound && is_mask_var[w[i + 3]]) {
+            uint32_t res_id = w[i + 2], var_id = w[i + 3], idx_id = w[i + 5];
+            uint32_t uidx = idx_id;
+            if (idx_id >= bound || !is_u32_id[idx_id]) {
+                uidx = nb++;
+                uint32_t bc[4] = {4u << 16 | OpBitcast, t_u32, uidx, idx_id};
+                if (!put_n(&o, bc, 4)) goto oom;
+            }
+            uint32_t raw_pg = nb++, arr_len = nb++, n_ent = nb++, last_ent = nb++, in_rng = nb++, pg = nb++;
+            uint32_t w0 = nb++, w1 = nb++, p0 = nb++, p1 = nb++, lo = nb++, hi = nb++;
+            uint32_t lo64 = nb++, hi64 = nb++, hi_sh = nb++, base_bda = nb++;
+            uint32_t in_pg = nb++, boff = nb++, off64 = nb++, addr64 = nb++;
+            uint32_t seq[] = {
+                5u << 16 | OpShrL,       t_u32,      raw_pg,   uidx,     c_u32_14,
+                5u << 16 | OpArrLen,     t_u32,      arr_len,  var_id,   0,
+                5u << 16 | OpShrL,       t_u32,      n_ent,    arr_len,  c_u32_1,
+                5u << 16 | OpISub_,      t_u32,      last_ent, n_ent,    c_u32_1,
+                5u << 16 | OpULt,        t_bool,     in_rng,   raw_pg,   last_ent,
+                6u << 16 | OpSelect_,    t_u32,      pg,       in_rng,   raw_pg,   last_ent,
+                5u << 16 | OpShl,        t_u32,      w0,       pg,       c_u32_1,
+                5u << 16 | OpIAdd_,      t_u32,      w1,       w0,       c_u32_1,
+                6u << 16 | OpAccessChain, p_unif_u32, p0,      var_id,   c_u32_0,  w0,
+                4u << 16 | OpLoad,       t_u32,      lo,       p0,
+                6u << 16 | OpAccessChain, p_unif_u32, p1,      var_id,   c_u32_0,  w1,
+                4u << 16 | OpLoad,       t_u32,      hi,       p1,
+                4u << 16 | OpUConv,      t_u64,      lo64,     lo,
+                4u << 16 | OpUConv,      t_u64,      hi64,     hi,
+                5u << 16 | OpShl,        t_u64,      hi_sh,    hi64,     c_u64_32,
+                5u << 16 | OpBitOr,      t_u64,      base_bda, lo64,     hi_sh,
+                5u << 16 | OpBitAnd,     t_u32,      in_pg,    uidx,     c_u32_3fff,
+                5u << 16 | OpShl,        t_u32,      boff,     in_pg,    c_u32_2,
+                4u << 16 | OpUConv,      t_u64,      off64,    boff,
+                5u << 16 | OpIAdd_,      t_u64,      addr64,   base_bda, off64,
+                4u << 16 | OpConvUToPtr, p_psb_u32,  res_id,   addr64,
+            };
+            if (!put_n(&o, seq, sizeof seq / 4)) goto oom;
+            i += len; continue;
+        }
+        if (i >= first_fn && op == OpLoad && len >= 4 && w[i + 3] < bound && is_ac_ptr[w[i + 3]]) {
+            if (len == 4) {
+                uint32_t x[6] = {6u << 16 | OpLoad, w[i + 1], w[i + 2], w[i + 3], 0x2u, 4u};
+                if (!put_n(&o, x, 6)) goto oom;
+            } else if (w[i + 4] & 0x2u) {
+                if (!put_n(&o, w + i, len)) goto oom;
+            } else {
+                uint32_t hdr = ((len + 1) << 16) | OpLoad;
+                if (!put(&o, hdr) || !put(&o, w[i + 1]) || !put(&o, w[i + 2]) || !put(&o, w[i + 3]) || !put(&o, w[i + 4] | 0x2u) || !put(&o, 4u)) goto oom;
+                if (len > 5 && !put_n(&o, w + i + 5, len - 5)) goto oom;
+            }
+            i += len; continue;
+        }
+        if (i >= first_fn && op == OpStore_ && len >= 3 && w[i + 1] < bound && is_ac_ptr[w[i + 1]]) {
+            if (len == 3) {
+                uint32_t x[5] = {5u << 16 | OpStore_, w[i + 1], w[i + 2], 0x2u, 4u};
+                if (!put_n(&o, x, 5)) goto oom;
+            } else if (w[i + 3] & 0x2u) {
+                if (!put_n(&o, w + i, len)) goto oom;
+            } else {
+                uint32_t hdr = ((len + 1) << 16) | OpStore_;
+                if (!put(&o, hdr) || !put(&o, w[i + 1]) || !put(&o, w[i + 2]) || !put(&o, w[i + 3] | 0x2u) || !put(&o, 4u)) goto oom;
+                if (len > 4 && !put_n(&o, w + i + 4, len - 4)) goto oom;
+            }
+            i += len; continue;
+        }
+        if (!put_n(&o, w + i, len)) goto oom;
+        i += len;
+    }
+    o.w[3] = nb;
+    *out_nw = o.n;
+    free(is_bblock); free(is_mask_var); free(is_ac_ptr); free(is_u32_id);
+    free(dset); free(dbind); free(ptee); free(st_m0); free(rta_elem); free(var_type); free(id_ty);
+    return o.w;
+oom:
+    snprintf(err, errn, "out of memory");
+fail:
+    free(is_bblock); free(is_mask_var); free(is_ac_ptr); free(is_u32_id);
+    free(dset); free(dbind); free(ptee); free(st_m0); free(rta_elem); free(var_type); free(id_ty);
+    free(o.w);
+    return NULL;
+}

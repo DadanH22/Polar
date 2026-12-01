@@ -755,6 +755,53 @@ int main(void) {
             free(pf);
         }
     }
+    {   // Virtual-pool SSBO software page table (vka_spv_vpool_ssbo): RO OpLoad, RW OpStore, and OpAtomicIAdd
+        static const uint32_t SPV_VP_SSBO[] = {
+            0x07230203, 0x00010300, 0, 26, 0,
+            2u << 16 | 17, 1,                                 // OpCapability Shader
+            3u << 16 | 14, 0, 1,                              // OpMemoryModel Logical GLSL450
+            5u << 16 | 15, 5, 4, 0x6e69616du, 0,              // OpEntryPoint GLCompute %4 "main"
+            6u << 16 | 16, 4, 17, 1, 1, 1,                    // OpExecutionMode %4 LocalSize 1 1 1
+            4u << 16 | 71, 6, 6, 4,                           // OpDecorate %6 ArrayStride 4
+            5u << 16 | 72, 7, 0, 35, 0,                       // OpMemberDecorate %7 0 Offset 0
+            3u << 16 | 71, 7, 3,                              // OpDecorate %7 BufferBlock
+            4u << 16 | 71, 9, 34, 0,                          // OpDecorate %9 DescriptorSet 0
+            4u << 16 | 71, 9, 33, 2,                          // OpDecorate %9 Binding 2
+            2u << 16 | 19, 2,                                 // %2 = OpTypeVoid
+            3u << 16 | 33, 3, 2,                              // %3 = OpTypeFunction %2
+            4u << 16 | 21, 5, 32, 0,                          // %5 = OpTypeInt 32 0 (uint)
+            3u << 16 | 29, 6, 5,                              // %6 = OpTypeRuntimeArray %5
+            3u << 16 | 30, 7, 6,                              // %7 = OpTypeStruct %6
+            4u << 16 | 32, 8, 2, 7,                           // %8 = OpTypePointer Uniform %7
+            4u << 16 | 59, 8, 9, 2,                           // %9 = OpVariable %8 Uniform
+            4u << 16 | 32, 10, 2, 5,                          // %10 = OpTypePointer Uniform %5
+            4u << 16 | 43, 5, 11, 0,                          // %11 = OpConstant %5 0
+            4u << 16 | 43, 5, 12, 1,                          // %12 = OpConstant %5 1
+            4u << 16 | 43, 5, 13, 2,                          // %13 = OpConstant %5 2
+            4u << 16 | 43, 5, 14, 0x12345u,                   // %14 = OpConstant %5 0x12345
+            5u << 16 | 54, 2, 4, 0, 3,                        // %4 = OpFunction %2 None %3
+            2u << 16 | 248, 15,                               // %15 = OpLabel
+            6u << 16 | 65, 10, 16, 9, 11, 14,                 // %16 = OpAccessChain %10 %9 %11 %14 (RO load)
+            4u << 16 | 61, 5, 17, 16,                         // %17 = OpLoad %5 %16
+            6u << 16 | 65, 10, 18, 9, 11, 13,                 // %18 = OpAccessChain %10 %9 %11 %13 (RW store)
+            3u << 16 | 62, 18, 17,                            // OpStore %18 %17
+            6u << 16 | 65, 10, 19, 9, 11, 12,                 // %19 = OpAccessChain %10 %9 %11 %12 (Atomic)
+            7u << 16 | 234, 5, 20, 19, 12, 11, 12,            // %20 = OpAtomicIAdd %5 %19 %12 %11 %12
+            1u << 16 | 253,                                   // OpReturn
+            1u << 16 | 56,                                    // OpFunctionEnd
+        };
+        size_t sn = sizeof SPV_VP_SSBO / 4, on = 0;
+        uint32_t *vp = vka_spv_vpool_ssbo(SPV_VP_SSBO, sn, 0, 1ull << 2, &on, err, sizeof err);
+        CHECK(vp != NULL, "vka_spv_vpool_ssbo rewrote RO+RW+Atomic shader (%s)", err);
+        if (vp) {
+            CHECK(count_op(vp, on, 120) == 3, "three OpConvertUToPtr (RO, RW, Atomic)");
+            CHECK(count_op(vp, on, 68) == 3, "three OpArrayLength bounds clamps");
+            if (val) CHECK(validate(vp, on, "vpool_ssbo"), "vpool_ssbo module valid under spirv-val");
+            free(vp);
+        }
+        uint32_t *miss = vka_spv_vpool_ssbo(SPV_VP_SSBO, sn, 0, 1ull << 5, &on, err, sizeof err);
+        CHECK(!miss, "vka_spv_vpool_ssbo rejects unmatched binding mask");
+    }
     printf("t_android_spvpatch: %s%s\n", g_fail ? "FAILED" : "ok", val ? "" : " (no spirv-val: structure only)");
     return g_fail != 0;
 }

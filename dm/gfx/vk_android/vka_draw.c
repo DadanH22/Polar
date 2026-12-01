@@ -98,7 +98,9 @@ static struct {
     struct { uint64_t addr, size, run; } samp[VPD_N][4];
     int nsamp[VPD_N];
 } g_vpd;
+static int vpd_on(void) { static int on = -1; if (on < 0) on = VKA_ENV("DM_VK_VPOOL_DIAG", 0) != 0; return on; }
 static void vpd_note(int cls, uint64_t addr, uint64_t size, uint64_t run) {
+    if (!vpd_on()) return;
     if (!g_vpd.min_va[cls] || addr < g_vpd.min_va[cls]) g_vpd.min_va[cls] = addr;
     uint64_t hi = addr + (size ? size : run);
     if (hi > g_vpd.max_va[cls]) g_vpd.max_va[cls] = hi;
@@ -114,6 +116,7 @@ static void vpd_note(int cls, uint64_t addr, uint64_t size, uint64_t run) {
     }
 }
 static void vpd_tick(uint64_t fr) {
+    if (!vpd_on()) return;
     if (!g_vpd.last_fr) { g_vpd.last_fr = fr ? fr : 1; return; }
     if (fr < g_vpd.last_fr + 300) return;
     g_vpd.last_fr = fr;
@@ -140,6 +143,199 @@ static void vpd_tick(uint64_t fr) {
     g_vpd.vb_vpool = g_vpd.vb_trunc = g_vpd.ib_vpool_ind = g_vpd.ib_trunc = 0;
     g_vpd.ssbo_vpool = g_vpd.ssbo_trunc = g_vpd.ssbo_null = g_vpd.ubo_trunc = 0;
     g_vpd.sk_ib_addr = g_vpd.sk_ind_addr = g_vpd.sk_pso_null = 0;
+}
+
+// ---------- Compact mirror VkBuffer for sparse virtual-pool Index Buffers (DM_VK_VPOOL_IB) ----------
+// Hardware vkCmdBindIndexBuffer requires one contiguous VkBuffer; on sparse: binding 0 devices, a virtual-pool IB spanning multiple
+// 4 MiB physical chunks is mirrored lazily up to max_mapped_end - base (capped safely), strictly outside any active render pass.
+enum { NIBM = 16 };
+typedef struct { uint64_t base, span, cap; VkBuffer buf; VkDeviceMemory mem; int dirty, active, logged; } ibm_ent;
+static ibm_ent g_ibm[NIBM];
+static int g_nibm;
+static pthread_mutex_t g_ibm_mu = PTHREAD_MUTEX_INITIALIZER;
+static int vpool_ib_on(void) { static int on = -1; if (on < 0) on = VKA_ENV("DM_VK_VPOOL_IB", 1) != 0; return on; }
+static uint64_t vpool_ib_cap(void) {
+    static uint64_t cap;
+    if (!cap) { int mb = VKA_ENV("DM_VK_VPOOL_IB_CAP_MB", 64); if (mb < 8) mb = 8; if (mb > 144) mb = 144; cap = (uint64_t)mb << 20; }
+    return cap;
+}
+typedef struct { VkBuffer buf; VkDeviceMemory mem; } ibm_retire_t;
+static void ibm_destroy(void *a) {
+    ibm_retire_t *r = a;
+    if (r->buf) vk.vkDestroyBuffer(V.dev, r->buf, NULL);
+    if (r->mem) vk.vkFreeMemory(V.dev, r->mem, NULL);
+    free(r);
+}
+static void ibm_retire(VkBuffer buf, VkDeviceMemory mem) {
+    ibm_retire_t *r = malloc(sizeof *r);
+    if (r) { *r = (ibm_retire_t){buf, mem}; vka_after(vka_fence_last() + 1, ibm_destroy, r); }
+}
+void vka_ib_vmap(uint64_t addr, uint64_t n) {
+    if (!n) return;
+    pthread_mutex_lock(&g_ibm_mu);
+    uint64_t cap = vpool_ib_cap();
+    for (int i = 0; i < g_nibm; i++) {
+        uint64_t lo = g_ibm[i].base, hi = lo + cap;
+        if (addr < hi && lo < addr + n) g_ibm[i].dirty = 1;
+    }
+    pthread_mutex_unlock(&g_ibm_mu);
+}
+static int vpool_ib_need(uint64_t addr) {
+    if (!vpool_ib_on() || !addr || vka_canon(addr) == addr) return 0;
+    pthread_mutex_lock(&g_ibm_mu);
+    for (int i = 0; i < g_nibm; i++) if (g_ibm[i].base == addr) {
+        int need = g_ibm[i].dirty;
+        pthread_mutex_unlock(&g_ibm_mu);
+        return need;
+    }
+    pthread_mutex_unlock(&g_ibm_mu);
+    return 1;
+}
+static void vpool_ib_sync(uint64_t addr) {
+    if (!g_cb || !vpool_ib_on() || !addr) return;
+    uint64_t cap = vpool_ib_cap(), max_end = addr, mapped = 0; uint32_t nruns = 0;
+    if (!vka_vmap_range_info(addr, cap, &max_end, &mapped, &nruns) || max_end <= addr) return;
+    uint64_t span = (max_end - addr + 3ull) & ~3ull;
+    if (span > cap) span = cap;
+    pthread_mutex_lock(&g_ibm_mu);
+    int idx = -1;
+    for (int i = 0; i < g_nibm; i++) if (g_ibm[i].base == addr) { idx = i; break; }
+    if (idx < 0) {
+        if (g_nibm < NIBM) idx = g_nibm++;
+        else { idx = 0; if (g_ibm[0].buf) ibm_retire(g_ibm[0].buf, g_ibm[0].mem); memset(&g_ibm[0], 0, sizeof g_ibm[0]); }
+        g_ibm[idx].base = addr;
+    }
+    ibm_ent *e = &g_ibm[idx];
+    if (nruns <= 1) {   // single contiguous chunk: zero-copy physical VkBuffer is sufficient
+        e->dirty = 0; e->active = 0; e->span = span;
+        pthread_mutex_unlock(&g_ibm_mu);
+        return;
+    }
+    if (!e->buf || span > e->cap) {
+        VkBuffer nb = VK_NULL_HANDLE; VkDeviceMemory nm = VK_NULL_HANDLE;
+        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = span, .usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VkResult r = vk.vkCreateBuffer(V.dev, &bi, NULL, &nb);
+        if (!r) {
+            VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, nb, &mr);
+            uint32_t ty = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+            if (ty == UINT32_MAX) ty = vka_mem_type(mr.memoryTypeBits, 0, 0);
+            VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = ty};
+            r = ty == UINT32_MAX ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vk.vkAllocateMemory(V.dev, &ai, NULL, &nm);
+            if (!r) r = vk.vkBindBufferMemory(V.dev, nb, nm, 0);
+        }
+        if (r) {
+            if (nb) vk.vkDestroyBuffer(V.dev, nb, NULL);
+            if (nm) vk.vkFreeMemory(V.dev, nm, NULL);
+            e->dirty = 0; e->active = 0;
+            pthread_mutex_unlock(&g_ibm_mu);
+            VRED_ONCE("vpool IB mirror at %#llx (%.1f MiB): allocation failed (%d): falling back to single chunk", (unsigned long long)addr, span / 1048576.0, r);
+            return;
+        }
+        if (e->buf) ibm_retire(e->buf, e->mem);
+        e->buf = nb; e->mem = nm; e->cap = span;
+    }
+    VkBuffer dbuf = e->buf;
+    int first_log = !e->logged; e->logged = 1;
+    e->span = span; e->dirty = 0; e->active = 1;
+    pthread_mutex_unlock(&g_ibm_mu);
+    vka_barrier(g_cb);
+    vk.vkCmdFillBuffer(g_cb, dbuf, 0, span, 0);
+    VkBufferMemoryBarrier b0 = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = dbuf, .offset = 0, .size = span};
+    vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &b0, 0, NULL);
+    uint64_t end = addr + span, rlo = 0, rlen = 0; VkBuffer sbuf = VK_NULL_HANDLE; VkDeviceSize soff = 0; uint32_t copied_runs = 0; uint64_t copied_bytes = 0;
+    for (uint64_t cur = addr; cur < end && vka_addr_next(cur, end, &rlo, &rlen, &sbuf, &soff); ) {
+        cur = rlo + rlen;
+        VkBufferCopy c = {soff, rlo - addr, rlen};
+        vk.vkCmdCopyBuffer(g_cb, sbuf, dbuf, 1, &c);
+        copied_runs++; copied_bytes += rlen;
+    }
+    VkBufferMemoryBarrier b1 = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_INDEX_READ_BIT,
+                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = dbuf, .offset = 0, .size = span};
+    vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 1, &b1, 0, NULL);
+    if (first_log) VLOG("vpool IB mirror: base=%#llx span=%.1f MiB mapped=%.1f MiB (%u runs; cap %.0f MiB)",
+                        (unsigned long long)addr, span / 1048576.0, copied_bytes / 1048576.0, copied_runs, cap / 1048576.0);
+}
+static int vpool_ib_get(uint64_t addr, VkBuffer *buf, VkDeviceSize *off) {
+    if (!vpool_ib_on() || !addr) return 0;
+    pthread_mutex_lock(&g_ibm_mu);
+    for (int i = 0; i < g_nibm; i++) if (g_ibm[i].base == addr && g_ibm[i].active && g_ibm[i].buf) {
+        *buf = g_ibm[i].buf; *off = 0;
+        pthread_mutex_unlock(&g_ibm_mu);
+        return 1;
+    }
+    pthread_mutex_unlock(&g_ibm_mu);
+    return 0;
+}
+
+// ---------- BDA software page table for sparse virtual-pool SSBOs (DM_VK_VPOOL_SSBO) ----------
+// When an SSBO in a sparse virtual pool is truncated (run < req) or starts in an unmapped hole (run == 0 with mapped
+// pages later in its range), we bind a tiny 64 KiB-page uint64_t VkDeviceAddress table (plus trailing 64 KiB zero-sink
+// sentinel) in the exact same SSBO slot, and vka_spv_vpool_ssbo() rewrites shader accesses to go through it via BDA.
+enum { NVPT = 64, VPT_MAX_PAGES = 16384 };   // up to 16384 * 64 KiB = 1 GiB per SSBO (128 KiB page table max)
+typedef struct { uint64_t addr, size, gen; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize range; } vpt_ent;
+static vpt_ent g_vpt[NVPT];
+static int g_nvpt;
+static uint64_t g_vp_ssbo_active[5], g_vp_cs_active;   // active BDA page-table SSBO masks for current draw / dispatch
+static int vpool_ssbo_on(void) { static int on = -1; if (on < 0) on = V.bda && VKA_ENV("DM_VK_VPOOL_SSBO", 1) != 0 && vka_mem_sink() != 0; return on; }
+static int vpool_ssbo_need(uint64_t addr, uint64_t size) {
+    if (!vpool_ssbo_on() || !addr) return 0;
+    uint64_t req = size ? size : V.sb_range;
+    VkBuffer b; VkDeviceSize o;
+    uint64_t run = vka_addr_run(addr, req, &b, &o);
+    if (run >= req) return 0;
+    if (run > 0) return vka_canon(addr) != addr;   // truncated inside a sparse virtual pool
+    uint64_t probe = size ? size : (64ull << 20);
+    return vka_vmap_range_info(addr, probe, NULL, NULL, NULL);   // starts in an unmapped hole, but later pages are mapped
+}
+static int vpool_pt_get(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
+    uint64_t vka_mem_gen(void);
+    uint64_t sink = vka_mem_sink();
+    if (!sink) return 0;
+    uint64_t eff_sz = size ? size : (64ull << 20);
+    uint64_t np64 = (eff_sz + 0xFFFFull) >> 16;
+    if (np64 > VPT_MAX_PAGES) np64 = VPT_MAX_PAGES;
+    VkDeviceSize need = (VkDeviceSize)(np64 + 1) * 8u;
+    uint64_t gen = vka_mem_gen();
+    int idx = -1;
+    for (int i = 0; i < g_nvpt; i++) if (g_vpt[i].addr == addr && g_vpt[i].size == eff_sz) { idx = i; break; }
+    if (idx < 0) {
+        if (g_nvpt < NVPT) idx = g_nvpt++;
+        else { idx = 0; if (g_vpt[0].buf) ibm_retire(g_vpt[0].buf, g_vpt[0].mem); memset(&g_vpt[0], 0, sizeof g_vpt[0]); }
+        g_vpt[idx].addr = addr; g_vpt[idx].size = eff_sz;
+    }
+    vpt_ent *e = &g_vpt[idx];
+    if (e->buf && e->gen == gen) { *bi = (VkDescriptorBufferInfo){e->buf, 0, e->range}; return 1; }
+    // Always allocate a fresh page-table buffer on gen change and defer-retire the old one so in-flight GPU submissions never read overwritten entries
+    VkBuffer nb = VK_NULL_HANDLE; VkDeviceMemory nm = VK_NULL_HANDLE; void *mp = NULL;
+    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = need, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+    VkResult r = vk.vkCreateBuffer(V.dev, &bci, NULL, &nb);
+    if (!r) {
+        VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, nb, &mr);
+        uint32_t ty = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = ty};
+        r = ty == UINT32_MAX ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vk.vkAllocateMemory(V.dev, &ai, NULL, &nm);
+        if (!r) r = vk.vkBindBufferMemory(V.dev, nb, nm, 0);
+        if (!r) r = vk.vkMapMemory(V.dev, nm, 0, mr.size, 0, &mp);
+    }
+    if (r || !mp) {
+        if (nb) vk.vkDestroyBuffer(V.dev, nb, NULL);
+        if (nm) vk.vkFreeMemory(V.dev, nm, NULL);
+        VRED_ONCE("vpool SSBO page table at %#llx (%llu bytes): allocation failed (%d)", (unsigned long long)addr, (unsigned long long)need, r);
+        return 0;
+    }
+    uint32_t nent = vka_vmap_fill_pt(addr, eff_sz, sink, (uint64_t *)mp, (uint32_t)(np64 + 1));
+    vk.vkUnmapMemory(V.dev, nm);
+    if (!nent) { vk.vkDestroyBuffer(V.dev, nb, NULL); vk.vkFreeMemory(V.dev, nm, NULL); return 0; }
+    if (e->buf) ibm_retire(e->buf, e->mem);
+    e->buf = nb; e->mem = nm;
+    e->range = (VkDeviceSize)nent * 8u;
+    e->gen = gen;
+    static int pt_logged;
+    if (pt_logged++ < 8) VLOG("vpool SSBO page table: addr=%#llx size=%.1f MiB -> %u entries (%.1f KiB PT, BDA sink %#llx)",
+                              (unsigned long long)addr, eff_sz / 1048576.0, nent, e->range / 1024.0, (unsigned long long)sink);
+    *bi = (VkDescriptorBufferInfo){e->buf, 0, e->range};
+    return 1;
 }
 
 // Whether draws and dispatches run. Without placed guest memory (an emulator's driver) the GPU sees no memory pool, so a game's draws would read nothing and only cost:
@@ -1630,7 +1826,10 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
     uint64_t tgen = 0, mgen = 0, tw_gen = 0;
     uint32_t sgen = 0, aref_u32 = 0;
     uint8_t afunc = (uint8_t)d->color.alpha_func;
-    int eligible = g_write_memo && st != 5 && !sh->has_ubo_ind && g_wk_prev[st].valid &&
+    int vp_rg = st == 5 ? 0 : vka_shader_tex_range(sh);
+    uint64_t vp_mask = st == 5 ? g_vp_cs_active : (vp_rg >= 0 && vp_rg < 5 ? g_vp_ssbo_active[vp_rg] : 0);
+    uint32_t vp_base = st == 5 ? 0u : (vp_rg >= 0 ? (uint32_t)vp_rg * DMSH_VK_STAGE_BINDINGS : 0u);
+    int eligible = g_write_memo && st != 5 && !vp_mask && !sh->has_ubo_ind && g_wk_prev[st].valid &&
                    n <= SWM_MAX && !g_class_log && !g_tex_peek_on && !g_sb_peek_on && !g_ub_peek_on &&
                    !atomic_load_explicit(&g_nsbw, memory_order_relaxed);
     int gens_loaded = 0;
@@ -1696,8 +1895,15 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
             int storage = r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             switch (r[i].what) {
-            case VKA_R_BUF: ok = storage ? ssbo_desc(r[i].addr, r[i].size, bi) : ubo_desc(r[i].addr, r[i].size, bi);
-                if (ok && storage && (r[i].flags & DMSH_VK_BF_RW)) vka_tex_gw_opaque(r[i].addr, bi->range);   // the shader may store into it
+            case VKA_R_BUF:
+                if (storage && vp_mask && r[i].binding >= vp_base && r[i].binding < vp_base + DMSH_VK_STAGE_BINDINGS &&
+                    ((vp_mask >> (r[i].binding - vp_base)) & 1ull)) {
+                    ok = vpool_pt_get(r[i].addr, r[i].size, bi);
+                    if (ok && (r[i].flags & DMSH_VK_BF_RW)) vka_tex_gw_opaque(r[i].addr, r[i].size ? r[i].size : (64ull << 20));
+                } else {
+                    ok = storage ? ssbo_desc(r[i].addr, r[i].size, bi) : ubo_desc(r[i].addr, r[i].size, bi);
+                    if (ok && storage && (r[i].flags & DMSH_VK_BF_RW)) vka_tex_gw_opaque(r[i].addr, bi->range);   // the shader may store into it
+                }
                 if (ok && storage && g_sb_peek_on) sb_peek_note(sh->key, st, &r[i]);
                 if (ok && !storage && g_ub_peek_on) ub_peek_note(sh->key, st, &r[i]);
                 if (ok && atomic_load_explicit(&g_nsbw, memory_order_relaxed)) sb_watch_use(sh->key, st, &r[i], storage, bi);
@@ -1856,6 +2062,22 @@ static void walk_all(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE]) {
 // them (as half floats, as normalized bytes; an R32 float view may flush denormal or NaN patterns). So the draw's pipeline takes the stage's module with those bindings
 // retyped (vka_shader_tex_module, vka_pso.c pstate_fill) and their records ask for views of the integer class. From the walk (walk_all, just before); a stage whose module
 // the rewrite refuses keeps the class twins. DM_VK_TEX_RETYPE=0 (live): never, as before
+static void ssbo_vp_masks(vka_shader *const sh[VKA_NSTAGE], uint64_t out[5]) {
+    memset(out, 0, 5 * sizeof *out);
+    if (!vpool_ssbo_on()) return;
+    for (int st = 0; st < VKA_NSTAGE; st++) {
+        if (!sh[st] || st == 5) continue;
+        int rg = vka_shader_tex_range(sh[st]);
+        if (rg < 0 || rg >= 5) continue;
+        uint32_t base = (uint32_t)rg * DMSH_VK_STAGE_BINDINGS;
+        const vka_res *r = g_wk.r[st];
+        for (int i = 0; i < g_wk.n[st]; i++) {
+            if (r[i].what != VKA_R_BUF || r[i].desc != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || r[i].elem) continue;
+            if (r[i].binding < base || r[i].binding >= base + DMSH_VK_STAGE_BINDINGS) continue;
+            if (vpool_ssbo_need(r[i].addr, r[i].size)) out[rg] |= 1ull << (r[i].binding - base);
+        }
+    }
+}
 static void tex_masks(vka_shader *const sh[VKA_NSTAGE], uint64_t tu[5], uint64_t ts[5]) {
     if (!g_tex_retype) return;
     static const int st_of[] = {0, 1, 2, 3, 4, 6, 7};
@@ -3088,6 +3310,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
                      x->binding, x->elem, x->what, x->desc, x->dim, x->flags, x->tid, x->sid, (unsigned long long)x->addr, (unsigned long long)x->size, why); }
     }
     if (make_images(d, sh, 1)) { vka_rp_end(); make_images(d, sh, 0); }
+    if (di && !expand && ind && vpool_ib_need(di->ibuf)) { vka_rp_end(); vpool_ib_sync(di->ibuf); }
     if (R.on && R.bar_pending && bar_hazard(sh, d)) { g_bar_late++; vka_rp_end(); }   // the game barrier taken inside the pass is needed here: the pass ends (its full barrier) first
     if (R.on && UB.n && ub_hazard(d, sh, mesh, dw, di)) vka_rp_end();
     int ds_checked = 0, ds_val = 0;
@@ -3187,14 +3410,18 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     PT(3);
     if (!mesh) vin_build_kept(d, sh[0], &k);
     PT(4);
+    uint64_t vp_ssbo[5] = {0};
+    ssbo_vp_masks(sh, vp_ssbo);
     int is_hybrid = 0;
     vka_layout lay = lay_mono;
-    VkPipeline p = vka_gfx_pipeline_ex(sh, &lay_mono, &k, &is_hybrid, &lay);
+    VkPipeline p = vka_gfx_pipeline_vp(sh, &lay_mono, &k, vp_ssbo, &is_hybrid, &lay);
+    memcpy(g_vp_ssbo_active, vp_ssbo, sizeof g_vp_ssbo_active);
+    uint64_t any_vp_ssbo = vp_ssbo[0] | vp_ssbo[1] | vp_ssbo[2] | vp_ssbo[3] | vp_ssbo[4];
     if (!p) { g_skipped++; g_vpd.sk_pso_null++; if (vks_pipeline_counts(vka_pso_wait)) g_skip_dev[VKS_PIPELINE]++; return; }   // the driver refused it (logged when it was made); one still being made in the background is not the driver's (vka_skipwarn.h)
     // DM_VK_INSTANCE: a direct indexed draw of one instance with only vertex and pixel shaders, their base modules and no retyped inputs may join the open run (its
     // instanced pipeline stays bound) or start one (decided at the sets, below)
     VkBuffer i_ib = VK_NULL_HANDLE; VkDeviceSize i_io = 0; VkIndexType i_it = VK_INDEX_TYPE_UINT16;
-    int icand = !is_hybrid && g_inst_on && !mesh && di && !di->ind && !expand && di->instances <= 1 && d->b.base_instance == 0 && sh[1] && !sh[2] && !sh[3] && !sh[4] && !d->rast_discard
+    int icand = !is_hybrid && !any_vp_ssbo && g_inst_on && !mesh && di && !di->ind && !expand && di->instances <= 1 && d->b.base_instance == 0 && sh[1] && !sh[2] && !sh[3] && !sh[4] && !d->rast_discard
                 && !(k.vin_u | k.vin_s) && k.fs_variant == DMSH_VK_MOD_BASE && lay.push && vka_enc_on() && inst_ib(di, &i_ib, &i_io, &i_it);
     int ijoin = icand && RUN.open && p == RUN.base.p && DY.valid && DY.pipe == RUN.ipipe && vka_enc_total() == RUN.mark && inst_same_draw(&RUN.base, i_ib, i_io, i_it, di, d);
     if (!ijoin) {
@@ -3493,6 +3720,8 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             vin_bind(d); VBC.valid = 0;
             if (!sets_push(&lay, VK_PIPELINE_BIND_POINT_GRAPHICS, 0)) { g_skipped++; return; }
             ijoin = 0; ib = i_ib; io = i_io; it = i_it;
+        } else if (ind && vpool_ib_get(di->ibuf, &ib, &io)) {
+            // Mirrored virtual-pool IB (synced outside render pass above)
         } else if (!vka_addr(di->ibuf, ind ? isz : isz * (uint64_t)(di->count > 0 ? di->count : 1), &ib, &io, NULL) || io % isz) { g_vpd.sk_ib_addr++; SKIPD(VKS_GUESTMEM, "index buffer at %#llx is not in placed guest RAM: skipped", (unsigned long long)di->ibuf); }
         else if (vka_canon(di->ibuf) != di->ibuf) {
             VkBuffer tb; VkDeviceSize to; uint64_t irun = vka_addr_run(di->ibuf, 1ull << 30, &tb, &to);
@@ -3556,11 +3785,22 @@ static VkPipeline img_retype(vka_shader *cs, const vka_layout *lay, VkPipeline p
         if (c == 1) um |= bit; else if (c == 2) sm |= bit; else fm |= bit;
     }
     uint64_t mixed = (um & sm) | ((um | sm) & fm); um &= ~mixed; sm &= ~mixed;   // (an array binding with elements of more than one class keeps its float type)
-    if (!(um | sm)) return p;
-    VkPipeline q = vka_cs_pipeline_img(cs, lay, um, sm);
+    uint64_t vp_ssbo = 0;
+    if (vpool_ssbo_on()) {
+        for (int i = 0; i < g_wk.n[5]; i++) {
+            if (r[i].what == VKA_R_BUF && r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !r[i].elem && r[i].binding < 64 && vpool_ssbo_need(r[i].addr, r[i].size))
+                vp_ssbo |= 1ull << r[i].binding;
+        }
+    }
+    g_vp_cs_active = 0;
+    if (!(um | sm | vp_ssbo)) return p;
+    VkPipeline q = vp_ssbo ? vka_cs_pipeline_vp(cs, lay, um, sm, &vp_ssbo) : vka_cs_pipeline_img(cs, lay, um, sm);
     if (!q) return vka_pso_wait ? VK_NULL_HANDLE : p;   // being made in the background (DM_VK_CS_ASYNC): the dispatch skipped, not run with the base pipeline; cannot be made: the base one
-    g_wk_prev[5].valid = 0;   // r[i].dim below is mutated in place
-    for (int i = 0; i < g_wk.n[5]; i++) if ((r[i].what == VKA_R_IMG || r[i].what == VKA_R_TEX || r[i].what == VKA_R_TBUF) && r[i].binding < 64 && ((um | sm) >> r[i].binding & 1)) r[i].dim |= um >> r[i].binding & 1 ? DMSH_VK_DIM_UINT : DMSH_VK_DIM_SINT;
+    g_vp_cs_active = vp_ssbo;
+    if (um | sm) {
+        g_wk_prev[5].valid = 0;   // r[i].dim below is mutated in place
+        for (int i = 0; i < g_wk.n[5]; i++) if ((r[i].what == VKA_R_IMG || r[i].what == VKA_R_TEX || r[i].what == VKA_R_TBUF) && r[i].binding < 64 && ((um | sm) >> r[i].binding & 1)) r[i].dim |= um >> r[i].binding & 1 ? DMSH_VK_DIM_UINT : DMSH_VK_DIM_SINT;
+    }
     return q;
 }
 // ---------- FSR 1 in place of a game's neural upscaler (DM_VK_NDSR) ----------

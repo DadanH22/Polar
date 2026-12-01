@@ -442,8 +442,12 @@ static uint64_t g_rows_up;   // bytes of partial row re-uploads (upload_rows_tra
 // DM_VK_SPARSE_LEVELS=0 makes every sparse texture at its full size (the earlier behaviour)
 static int sparse_sampled(const tex_t *t, const vka_fmt *f) {   // a sparse pool's texture whose content is its storage (storage_mode ST_SPARSE)
     const nvn_texdesc *d = &t->d;
+    // Block-compressed formats cannot be native render targets or storage images (bc_src alias init sets gpu_owned=1, vmin=0 separately);
+    // engines like Ubisoft Anvil set COMPRESSIBLE/IMAGE on streamed sparse BC textures.
+    unsigned disallow = NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET |
+                        (compressed(f) ? 0u : (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE));
     return t->mem && t->pool && pool_sparse(t->pool) && d->samples <= 1 && f->kind < 3 && d->target != NVN_TEXTURE_TARGET_BUFFER
-        && !(d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE));
+        && !(d->flags & disallow);
 }
 // A sparse pool's SPARSE texture whose content is the GPU's (a render target or shader image: COMPRESSIBLE or IMAGE, which sparse_sampled leaves out): on the Switch only
 // its mapped 64 KB pages have memory. Mario Kart World 1.8.0 makes ten of them after its first frames (16384x16384 R8, 8192x8192 RG16 / R16 terrain render targets, kartnative's
@@ -1414,6 +1418,7 @@ static int img_rebase(vka_img *im, uint32_t base, VkCommandBuffer cb) {
 // A sparse texture whose pages or mappings changed: its finest mapped level moved finer, or two or more levels coarser, → made again; else the changed parts uploaded
 static uint64_t g_sp_refreshes, g_sp_gw_virt, g_sp_gw_phys, g_sp_diag_fr;
 static int g_sp_gw_nsamp;
+static int sp_diag_on(void) { static int on = -1; if (on < 0) on = VKA_ENV("DM_VK_VPOOL_DIAG", 0) != 0; return on; }
 static void sparse_refresh(vka_img *im, VkCommandBuffer cb) {
     g_sp_refreshes++;
     uint32_t vmin, b = sparse_base(im->vpool, im->mem, &im->d, &im->L, &vmin);
@@ -4056,8 +4061,10 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         static vka_img **sp_by; static int sp_cap; int nsp = 0;
         if (any) {
             if (bycap < g_nlive) { bycap = g_nlive + 256; by = realloc(by, (size_t)bycap * sizeof *by); by_gen = ~0ull; }
-            if (sp_cap < g_nlive) { sp_cap = g_nlive + 256; sp_by = realloc(sp_by, (size_t)sp_cap * sizeof *sp_by); }
-            for (int j = 0; j < g_nlive; j++) { vka_img *im = g_live[j]; if (im->vpool && im->mem && !im->gpu_owned && !img_pool_dead(im)) sp_by[nsp++] = im; }
+            if (sp_diag_on()) {
+                if (sp_cap < g_nlive) { sp_cap = g_nlive + 256; sp_by = realloc(sp_by, (size_t)sp_cap * sizeof *sp_by); }
+                for (int j = 0; j < g_nlive; j++) { vka_img *im = g_live[j]; if (im->vpool && im->mem && !im->gpu_owned && !img_pool_dead(im)) sp_by[nsp++] = im; }
+            }
             if (keep) {
                 if (by_gen != g_live_gen) { nall = 0; for (int j = 0; j < g_nlive; j++) if (g_live[j]->mem) by[nall++] = g_live[j]; qsort(by, (size_t)nall, sizeof *by, img_by_mem); by_gen = g_live_gen; }
                 nby = nall; for (int j = 0; j < nby; j++) if (GW_TAKES(by[j]) && by[j]->L.size > maxsz) maxsz = by[j]->L.size;
@@ -4179,7 +4186,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
             if (g_reup++ < 8) VLOG("texture serial %llu %ux%u format %#x flags %#x target %d: its storage changed, re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format, im->d.flags, im->d.target);
         }
     }
-    {
+    if (sp_diag_on()) {
         uint64_t fr = vka_frame();
         if (!g_sp_diag_fr) g_sp_diag_fr = fr ? fr : 1;
         else if (fr >= g_sp_diag_fr + 300) {
