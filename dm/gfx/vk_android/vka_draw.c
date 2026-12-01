@@ -1939,7 +1939,13 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
                 if (tid && vka_tex_id_is_buffer(tid)) {   // a buffer texture read as an image: its copy (vka_tbuf.c, made in make_images); as a storage image, not done
                     if (!storage) {
                         v = vka_tbuf_image_view(tid, r[i].dim);
-                        if (!v && VKA_ENV("DM_VK_TBUF", 1)) VRED_ONCE("shader %016llx binding %u: buffer texture ID %d (dim %#x) has no image view: it reads as zeros", (unsigned long long)sh->key, r[i].binding, tid, r[i].dim);
+                        if (!v && VKA_ENV("DM_VK_TBUF", 1)) {
+                            static uint64_t tb_seen[16]; static int tb_n;
+                            uint64_t h = (sh->key * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)r[i].binding << 48) ^ ((uint64_t)(uint32_t)tid << 16) ^ (uint64_t)r[i].dim;
+                            int dup = 0; for (int q = 0; q < tb_n; q++) if (tb_seen[q] == h) { dup = 1; break; }
+                            if (!dup && tb_n < 16) { tb_seen[tb_n++] = h;
+                                VRED("shader %016llx binding %u: buffer texture ID %d (dim %#x) has no image view: it reads as zeros", (unsigned long long)sh->key, r[i].binding, tid, r[i].dim); }
+                        }
                     }
                     else { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8) VRED("shader %016llx binding %u: buffer texture ID %d bound as a storage image: not done, it reads and writes nothing", (unsigned long long)sh->key, r[i].binding, tid); }
                     if (!v && !V.null_desc) v = placeholder(r[i].dim, storage);

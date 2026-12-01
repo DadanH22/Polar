@@ -363,7 +363,7 @@ int vka_tbuf_pending(int id, uint8_t dim) {
     int mode = tbuf_mode();
     if (!mode) return 0;
     uint32_t ver = vka_tex_id_ver(id);
-    uint64_t fr = vka_frame(), wgen = atomic_load_explicit(&g_twrote_gen, memory_order_acquire);
+    uint64_t fr = vka_frame() + 1, wgen = atomic_load_explicit(&g_twrote_gen, memory_order_acquire);   // (+1: never 0, so frame 0 copies are distinguished from uncopied)
     tpm_ent *pm = &g_tpm[((uint32_t)id * 7u + dim) & 255u];
     if (pm->id == id && pm->dim == dim && pm->mode == mode && pm->ver == ver && pm->fr == fr && pm->wgen == wgen) return 0;
     tb_t t; int is2d;
@@ -406,7 +406,7 @@ void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
     int hok = t.bytes <= TBUF_HASH_MAX && VKA_ENV("DM_VK_TBUF_HASH", 1) && tbuf_hash(t.addr, t.bytes, &h);
     pthread_mutex_lock(&g_mu);
     timg *x = img_find(&t, is2d, vfmt); if (!x) x = img_make(&t, is2d, vfmt);
-    uint64_t fr = vka_frame();
+    uint64_t fr = vka_frame() + 1;   // (+1: never 0)
     if (!x || ((x->copied_frame == fr || (x->sparse && x->copied_frame)) && !x->dirty)) { pthread_mutex_unlock(&g_mu); return; }
     uint64_t n = is2d ? t.elems : x->w, bytes = n * t.f.bpb;
     VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0;
@@ -510,7 +510,7 @@ VkImageView vka_tbuf_image_view(int id, uint8_t dim) {
     VkFormat vfmt = tbuf_view_fmt(t.f.view, dim);
     pthread_mutex_lock(&g_mu);
     timg *x = img_find(&t, is2d, vfmt); VkImageView v = VK_NULL_HANDLE;
-    if (x && x->copied_frame) { x->last = vka_frame(); v = x->v; }
+    if (x && x->copied_frame) { x->last = vka_frame() + 1; v = x->v; }
     pthread_mutex_unlock(&g_mu);
     return v;
 }
