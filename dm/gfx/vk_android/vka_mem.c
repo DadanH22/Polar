@@ -983,6 +983,24 @@ int vka_addr_next(uint64_t cur, uint64_t end, uint64_t *run_lo, uint64_t *run_le
     }
     return 1;
 }
+int vka_vmap_overlaps_phys(uint64_t paddr, uint64_t plen, uint64_t vlo, uint64_t vhi) {
+    if (!plen || vlo >= vhi || !atomic_load_explicit(&g_nvm_a, memory_order_relaxed)) return 0;
+    uint64_t pend = paddr + plen;
+    int hit = 0;
+    pthread_rwlock_rdlock(&g_rw);
+    int vi = vm_find((uintptr_t)vlo);
+    if (vi < 0 || g_vm[vi].vhi <= vlo) vi++;
+    for (; vi < g_nvm && g_vm[vi].vlo < vhi; vi++) {
+        uint64_t a = vlo > g_vm[vi].vlo ? vlo : g_vm[vi].vlo;
+        uint64_t b = vhi < g_vm[vi].vhi ? vhi : g_vm[vi].vhi;
+        if (b <= a) continue;
+        uint64_t pa = (uint64_t)g_vm[vi].plo + (a - (uint64_t)g_vm[vi].vlo);
+        uint64_t pb = pa + (b - a);
+        if (pa < pend && paddr < pb) { hit = 1; break; }
+    }
+    pthread_rwlock_unlock(&g_rw);
+    return hit;
+}
 
 // Raw global memory's sink (dmsh_abi.h DMSH_GMEM_MAP_*, entry 0's words 6 and 7; vk_android_spv.py gmem_sink): the device address of a buffer of its own that the library's
 // branchless helpers load from and store to when an address lies in no pool, so such an access touches no guest memory (the translator's helpers skipped it in a branch).

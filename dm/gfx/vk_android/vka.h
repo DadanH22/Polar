@@ -266,6 +266,7 @@ uint64_t vka_canon(uint64_t addr);                    // resolves a mapped virtu
 int vka_mem_release(uintptr_t lo, uintptr_t hi);    // the host gives [lo, hi) back: segments there are given back first; 0 = the host releases the range itself
 uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // bytes from addr (at most len) in the segment that holds addr, 0 = none
 int vka_addr_next(uint64_t cur, uint64_t end, uint64_t *run_lo, uint64_t *run_len, VkBuffer *buf, VkDeviceSize *off);   // next placed (physical or virtual-aliased) run in [cur, end); 0 = none
+int vka_vmap_overlaps_phys(uint64_t paddr, uint64_t plen, uint64_t vlo, uint64_t vhi);   // 1 = some g_vm mapping in [vlo, vhi) maps to physical bytes overlapping [paddr, paddr + plen)
 void vka_tbuf_vmap(uint64_t addr, uint64_t n, int unmap);   // vka_tbuf.c: virtual pool map/unmap overlapping a cached buffer-texture image
 extern _Atomic uint32_t vka_seg_gen;   // vka_mem.c: bumped when a segment's buffer is destroyed (views over segment buffers are made again)
 void vka_mem_join_due(void);   // the replay thread at a submission's start: joins the parts of pools placed by parts that a range given to the GPU lies across (vka_mem.c)

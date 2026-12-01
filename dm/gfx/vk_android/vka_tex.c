@@ -1412,7 +1412,10 @@ static int img_rebase(vka_img *im, uint32_t base, VkCommandBuffer cb) {
     return 1;
 }
 // A sparse texture whose pages or mappings changed: its finest mapped level moved finer, or two or more levels coarser, → made again; else the changed parts uploaded
+static uint64_t g_sp_refreshes, g_sp_gw_virt, g_sp_gw_phys, g_sp_diag_fr;
+static int g_sp_gw_nsamp;
 static void sparse_refresh(vka_img *im, VkCommandBuffer cb) {
+    g_sp_refreshes++;
     uint32_t vmin, b = sparse_base(im->vpool, im->mem, &im->d, &im->L, &vmin);
     if (b < im->bfloor && vks_va_free() < im->bneed) b = im->bfloor;   // (levels left out for the sparse address space; tried again once what the finer level asked for is free: a
                                                                           // rebase counts the old image's address space until it goes, vka_after, and a finer start must fit beside the current image)
@@ -4050,8 +4053,11 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         #define GW_TAKES_UNINIT(im) ((im)->samples == 1 && (im)->f.kind < 3 && !((im)->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE)))
         #define GW_TAKES(im) (GW_TAKES_MEM(im) && ((im)->from_mem || GW_TAKES_UNINIT(im)))
         for (int i = 0; i < g_ngw && !any; i++) any = g_gw[i].fence && g_gw[i].fence <= done;
+        static vka_img **sp_by; static int sp_cap; int nsp = 0;
         if (any) {
             if (bycap < g_nlive) { bycap = g_nlive + 256; by = realloc(by, (size_t)bycap * sizeof *by); by_gen = ~0ull; }
+            if (sp_cap < g_nlive) { sp_cap = g_nlive + 256; sp_by = realloc(sp_by, (size_t)sp_cap * sizeof *sp_by); }
+            for (int j = 0; j < g_nlive; j++) { vka_img *im = g_live[j]; if (im->vpool && im->mem && !im->gpu_owned && !img_pool_dead(im)) sp_by[nsp++] = im; }
             if (keep) {
                 if (by_gen != g_live_gen) { nall = 0; for (int j = 0; j < g_nlive; j++) if (g_live[j]->mem) by[nall++] = g_live[j]; qsort(by, (size_t)nall, sizeof *by, img_by_mem); by_gen = g_live_gen; }
                 nby = nall; for (int j = 0; j < nby; j++) if (GW_TAKES(by[j]) && by[j]->L.size > maxsz) maxsz = by[j]->L.size;
@@ -4077,6 +4083,19 @@ void vka_tex_prepare(VkCommandBuffer cb) {
                 g_gw_late++; if (g_gw_late <= 8 || !(g_gw_late & (g_gw_late - 1))) VLOG("textures re-uploaded after a GPU write into their storage: %llu (uploads that applied pending GPU writes: %llu; pages raw global memory stores wrote: %llu)", (unsigned long long)g_gw_late, (unsigned long long)g_gw_over, (unsigned long long)g_gml_pages);
                 if (g_gw_late <= 8) VLOG("texture serial %llu %ux%u format %#x: a GPU write into its storage (%s %#llx+%#llx) is done, re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format,
                                           w->kind == GW_COPY ? "copy" : w->kind == GW_FILL ? "fill" : w->kind == GW_UPDATE ? "inline update" : "store", (unsigned long long)w->lo, (unsigned long long)(w->hi - w->lo));
+            }
+            for (int j = 0; j < nsp; j++) {
+                vka_img *im = sp_by[j]; uint64_t a = (uint64_t)(uintptr_t)im->mem, b = a + im->L.size;
+                int vhit = w->lo < b && a < w->hi;
+                int phit = !vhit && vka_vmap_overlaps_phys(w->lo, w->hi - w->lo, a, b);
+                if (vhit) g_sp_gw_virt++;
+                else if (phit) g_sp_gw_phys++;
+                if ((vhit || phit) && g_sp_gw_nsamp < 4) {
+                    g_sp_gw_nsamp++;
+                    VLOG("sparse tex gw overlap sample #%d (%s): serial %llu %ux%u format %#x gw=%#llx+%#llx kind=%u",
+                         g_sp_gw_nsamp, vhit ? "virt" : "phys", (unsigned long long)im->serial, im->d.width, im->d.height,
+                         im->d.format, (unsigned long long)w->lo, (unsigned long long)(w->hi - w->lo), w->kind);
+                }
             }
             free(w->data);
         }
@@ -4158,6 +4177,26 @@ void vka_tex_prepare(VkCommandBuffer cb) {
             if (upload_bands_tracked(im, &t, cb, lo, hi, im->stamp)) { if (g_reup++ < 8) VLOG("texture serial %llu %ux%u format %#x: the bands of its storage that changed re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format); continue; }
             upload_tracked(im, &t, cb);
             if (g_reup++ < 8) VLOG("texture serial %llu %ux%u format %#x flags %#x target %d: its storage changed, re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format, im->d.flags, im->d.target);
+        }
+    }
+    {
+        uint64_t fr = vka_frame();
+        if (!g_sp_diag_fr) g_sp_diag_fr = fr ? fr : 1;
+        else if (fr >= g_sp_diag_fr + 300) {
+            g_sp_diag_fr = fr;
+            uint32_t n_sp = 0, n_vmin = 0, n_zero = 0;
+            for (int i = 0; i < g_nlive; i++) {
+                vka_img *im = g_live[i];
+                if (!im->vpool || !im->mem || img_pool_dead(im)) continue;
+                n_sp++;
+                if (im->vmin > 0) n_vmin++;
+                if (!nvn_sparse_any(im->vpool, (uint64_t)(uintptr_t)im->mem, im->L.size)) n_zero++;
+            }
+            if (n_sp || g_sp_refreshes || g_sp_gw_virt || g_sp_gw_phys)
+                VLOG("sparse tex diag (f%llu): live=%u vmin>0=%u unmapped_all=%u refreshes=%llu gw_virt=%llu gw_phys=%llu",
+                     (unsigned long long)fr, n_sp, n_vmin, n_zero, (unsigned long long)g_sp_refreshes,
+                     (unsigned long long)g_sp_gw_virt, (unsigned long long)g_sp_gw_phys);
+            g_sp_gw_virt = g_sp_gw_phys = 0;
         }
     }
     nvn_pool_use(0);   // (write_tex takes it again for each ID, after letting g_tmu go: never twice on one thread)

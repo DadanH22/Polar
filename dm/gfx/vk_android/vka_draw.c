@@ -86,6 +86,62 @@ static uint32_t g_claim_words;   // the draw's claim words (an upper bound of it
 #define SKIPD(c, ...) do { g_skip_dev[c]++; SKIP(__VA_ARGS__); } while (0)   // (SKIP, counted as a device cause)
 #define SKIP(...) do { g_skipped++; static _Atomic int n_; if (atomic_fetch_add(&n_, 1) < 4) VRED(__VA_ARGS__); return; } while (0)
 
+// Step-A diagnostic counters (zero behavior change): virtual-pool VB/IB/SSBO/UBO truncations, VA footprint, and SKIPD breakdown per 300 frames
+enum { VPD_VB, VPD_IB, VPD_SSBO, VPD_UBO, VPD_N };
+static const char *const g_vpd_name[VPD_N] = {"VB", "IB", "SSBO", "UBO"};
+static struct {
+    uint64_t last_fr;
+    uint64_t vb_vpool, vb_trunc, ib_vpool_ind, ib_trunc, ssbo_vpool, ssbo_trunc, ssbo_null, ubo_trunc;
+    uint64_t sk_ib_addr, sk_ind_addr, sk_pso_null;
+    uint64_t prev_skip, prev_dev[VKS_N];
+    uint64_t min_va[VPD_N], max_va[VPD_N], max_req[VPD_N], max_run[VPD_N];
+    struct { uint64_t addr, size, run; } samp[VPD_N][4];
+    int nsamp[VPD_N];
+} g_vpd;
+static void vpd_note(int cls, uint64_t addr, uint64_t size, uint64_t run) {
+    if (!g_vpd.min_va[cls] || addr < g_vpd.min_va[cls]) g_vpd.min_va[cls] = addr;
+    uint64_t hi = addr + (size ? size : run);
+    if (hi > g_vpd.max_va[cls]) g_vpd.max_va[cls] = hi;
+    if (size > g_vpd.max_req[cls]) g_vpd.max_req[cls] = size;
+    if (run > g_vpd.max_run[cls]) g_vpd.max_run[cls] = run;
+    int ns = g_vpd.nsamp[cls];
+    if (ns < 4) {
+        for (int i = 0; i < ns; i++) if (g_vpd.samp[cls][i].addr == addr && g_vpd.samp[cls][i].size == size && g_vpd.samp[cls][i].run == run) return;
+        g_vpd.samp[cls][ns].addr = addr; g_vpd.samp[cls][ns].size = size; g_vpd.samp[cls][ns].run = run;
+        g_vpd.nsamp[cls] = ns + 1;
+        VLOG("vpool diag %s trunc sample #%d: addr=%#llx size=%#llx (%.2f MiB) run=%#llx (%.2f MiB)",
+             g_vpd_name[cls], ns + 1, (unsigned long long)addr, (unsigned long long)size, size / 1048576.0, (unsigned long long)run, run / 1048576.0);
+    }
+}
+static void vpd_tick(uint64_t fr) {
+    if (!g_vpd.last_fr) { g_vpd.last_fr = fr ? fr : 1; return; }
+    if (fr < g_vpd.last_fr + 300) return;
+    g_vpd.last_fr = fr;
+    if (g_vpd.vb_vpool || g_vpd.vb_trunc || g_vpd.ib_vpool_ind || g_vpd.ib_trunc || g_vpd.ssbo_vpool || g_vpd.ssbo_trunc || g_vpd.ssbo_null || g_vpd.ubo_trunc) {
+        VLOG("vpool diag (f%llu): vb_vp=%llu vb_trunc=%llu ib_vp_ind=%llu ib_trunc=%llu ssbo_vp=%llu ssbo_trunc=%llu ssbo_null=%llu ubo_trunc=%llu",
+             (unsigned long long)fr, (unsigned long long)g_vpd.vb_vpool, (unsigned long long)g_vpd.vb_trunc, (unsigned long long)g_vpd.ib_vpool_ind,
+             (unsigned long long)g_vpd.ib_trunc, (unsigned long long)g_vpd.ssbo_vpool, (unsigned long long)g_vpd.ssbo_trunc,
+             (unsigned long long)g_vpd.ssbo_null, (unsigned long long)g_vpd.ubo_trunc);
+        for (int c = 0; c < VPD_N; c++) if (g_vpd.min_va[c])
+            VLOG("vpool diag %s footprint: [%#llx..%#llx] (span %.1f MiB, max_req %.1f MiB, max_run %.1f MiB)",
+                 g_vpd_name[c], (unsigned long long)g_vpd.min_va[c], (unsigned long long)g_vpd.max_va[c],
+                 (g_vpd.max_va[c] - g_vpd.min_va[c]) / 1048576.0, g_vpd.max_req[c] / 1048576.0, g_vpd.max_run[c] / 1048576.0);
+    }
+    uint64_t dsk = g_skipped - g_vpd.prev_skip;
+    uint64_t dd[VKS_N]; uint64_t ddev = 0;
+    for (int i = 0; i < VKS_N; i++) { dd[i] = g_skip_dev[i] - g_vpd.prev_dev[i]; ddev += dd[i]; g_vpd.prev_dev[i] = g_skip_dev[i]; }
+    g_vpd.prev_skip = g_skipped;
+    if (dsk || ddev || g_vpd.sk_ib_addr || g_vpd.sk_ind_addr || g_vpd.sk_pso_null)
+        VLOG("skip diag (f%llu): total=%llu (mesh=%llu shader=%llu pso=%llu feat=%llu miss=%llu gmem=%llu other=%llu; ib_addr=%llu ind_addr=%llu pso_null=%llu)",
+             (unsigned long long)fr, (unsigned long long)dsk, (unsigned long long)dd[VKS_MESH], (unsigned long long)dd[VKS_SHADER],
+             (unsigned long long)dd[VKS_PIPELINE], (unsigned long long)dd[VKS_FEATURE], (unsigned long long)dd[VKS_MISSING],
+             (unsigned long long)dd[VKS_GUESTMEM], (unsigned long long)(dsk > ddev ? dsk - ddev : 0),
+             (unsigned long long)g_vpd.sk_ib_addr, (unsigned long long)g_vpd.sk_ind_addr, (unsigned long long)g_vpd.sk_pso_null);
+    g_vpd.vb_vpool = g_vpd.vb_trunc = g_vpd.ib_vpool_ind = g_vpd.ib_trunc = 0;
+    g_vpd.ssbo_vpool = g_vpd.ssbo_trunc = g_vpd.ssbo_null = g_vpd.ubo_trunc = 0;
+    g_vpd.sk_ib_addr = g_vpd.sk_ind_addr = g_vpd.sk_pso_null = 0;
+}
+
 // Whether draws and dispatches run. Without placed guest memory (an emulator's driver) the GPU sees no memory pool, so a game's draws would read nothing and only cost:
 // pipeline compiles there take minutes each. Off there by default, on with placed memory; DM_VK_DRAW=0 / 1 overrides, the selftest turns them on for its own memory
 static int g_force_draws, g_draws_env = -2;
@@ -1142,6 +1198,7 @@ static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
     if (!size || size > V.ub_range) size = size ? V.ub_range : 65536 < V.ub_range ? 65536 : V.ub_range;
     VkBuffer b; VkDeviceSize o;
     uint64_t run = vka_addr_run(addr, size, &b, &o);
+    if (run && run < size && vka_canon(addr) != addr) { g_vpd.ubo_trunc++; vpd_note(VPD_UBO, addr, size, run); }
     if (UB.n && ub_overlaps(addr, run ? run : size)) {
         uint64_t sz = run && run < size ? run : size;
         if (UB.m_valid && UB.m_seq == UB.seq && UB.m_addr == addr && UB.m_size == sz) { *bi = (VkDescriptorBufferInfo){UB.m_span.buf, UB.m_span.off, sz}; return 1; }
@@ -1397,8 +1454,10 @@ static void rt_peek(const char *what, int i, const tex_t *t, const vka_img *im, 
 }
 static int ssbo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
     VkBuffer b; VkDeviceSize o;
-    uint64_t run = vka_addr_run(addr, size ? size : V.sb_range, &b, &o);
+    uint64_t req = size ? size : V.sb_range;
+    uint64_t run = vka_addr_run(addr, req, &b, &o);
     if (!run) {
+        g_vpd.ssbo_null++;
         static _Atomic int logged;
         if (!atomic_exchange(&logged, 1)) {
             void vka_mem_describe(uint64_t addr, char *out, size_t n);
@@ -1406,6 +1465,10 @@ static int ssbo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
             VRED("storage buffer at %#llx is not in placed guest RAM: it is not bound (%s)", (unsigned long long)addr, seg);
         }
         return 0;
+    }
+    if (vka_canon(addr) != addr) {
+        g_vpd.ssbo_vpool++;
+        if (run < req) { g_vpd.ssbo_trunc++; vpd_note(VPD_SSBO, addr, size, run); }
     }
     if (run > V.sb_range) run = V.sb_range;
     *bi = (VkDescriptorBufferInfo){b, o, run}; return 1;
@@ -2284,8 +2347,11 @@ static void vin_bind(const vka_dstate *d) {
     for (uint32_t st = 0; st < 16; st++) if (VI.used >> st & 1) {   // each stream at its address, as far as it is bound and placed
         VkBuffer b = g_zero.buf; VkDeviceSize o = g_zero.off, sz = 65536;
         uint64_t addr = d->vbuf[st].address, size = d->vbuf[st].size;
-        if (addr) { VkBuffer cb; VkDeviceSize co; uint64_t run = vka_addr_run(addr, size ? size : 1ull << 30, &cb, &co);
-                    if (run) { b = cb; o = co; sz = run; } else VRED_ONCE("vertex stream at %#llx is not in placed guest RAM: it reads zeros", (unsigned long long)addr); }
+        if (addr) { VkBuffer cb; VkDeviceSize co; uint64_t req = size ? size : 1ull << 30; uint64_t run = vka_addr_run(addr, req, &cb, &co);
+                    if (run) {
+                        if (vka_canon(addr) != addr) { g_vpd.vb_vpool++; if (run < req) { g_vpd.vb_trunc++; vpd_note(VPD_VB, addr, size, run); } }
+                        b = cb; o = co; sz = run;
+                    } else VRED_ONCE("vertex stream at %#llx is not in placed guest RAM: it reads zeros", (unsigned long long)addr); }
         vb_set(st, b, o, sz, &n0, &nn, rb, ro, rs);
     }
     if (VI.zero) vb_set(VI.zb, g_zero.buf, g_zero.off, 65536, &n0, &nn, rb, ro, rs);
@@ -2861,6 +2927,7 @@ static void rd_run(const vka_dstate *d) {
 }
 static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const p_draw *dw, const p_draw_idx *di) {
     if (!g_cb || !draws_on() || !statics()) { g_skipped++; return; }
+    { uint64_t vka_frame(void); vpd_tick(vka_frame()); }
     if (RUN.open && RUN.fast && di && !dw && g_inst_on && inst_fast(d, rt, has_rt, sc, has_sc, di)) {   // DM_VK_INSTANCE: the run's next object, no walk
         if (g_shader_stats && g_ss_last >= 0) { ss_ent *e = &g_ss[g_ss_last]; e->draws++; e->joined++; e->inst++; e->verts += di->count > 0 ? di->count : 0; ss_tick(); }
         return;
@@ -3123,7 +3190,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     int is_hybrid = 0;
     vka_layout lay = lay_mono;
     VkPipeline p = vka_gfx_pipeline_ex(sh, &lay_mono, &k, &is_hybrid, &lay);
-    if (!p) { g_skipped++; if (vks_pipeline_counts(vka_pso_wait)) g_skip_dev[VKS_PIPELINE]++; return; }   // the driver refused it (logged when it was made); one still being made in the background is not the driver's (vka_skipwarn.h)
+    if (!p) { g_skipped++; g_vpd.sk_pso_null++; if (vks_pipeline_counts(vka_pso_wait)) g_skip_dev[VKS_PIPELINE]++; return; }   // the driver refused it (logged when it was made); one still being made in the background is not the driver's (vka_skipwarn.h)
     // DM_VK_INSTANCE: a direct indexed draw of one instance with only vertex and pixel shaders, their base modules and no retyped inputs may join the open run (its
     // instanced pipeline stays bound) or start one (decided at the sets, below)
     VkBuffer i_ib = VK_NULL_HANDLE; VkDeviceSize i_io = 0; VkIndexType i_it = VK_INDEX_TYPE_UINT16;
@@ -3406,7 +3473,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         if (ind) { VkBuffer b, cb; VkDeviceSize o, co;
                    VRED_ONCE("indirect draws: outside vertex shaders, the driver segment's base instance (c0 + 0x644) reads the record's, not the GPU's");
                    if (mdi_n) { if (mdi_gpu && mdi_ranges(ind, mdi, mdi_n, mdi_st, 16, &b, &o, &cb, &co)) vk.vkCmdDrawIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st); else mdi_cpu(0, ind, mdi, mdi_n, mdi_st, mdi_gpu); }
-                   else { if (!vka_addr(ind, 16, &b, &o, NULL) || (o & 3)) SKIPD(VKS_GUESTMEM, "indirect draw arguments at %#llx are not in placed guest RAM: skipped", (unsigned long long)ind);
+                   else { if (!vka_addr(ind, 16, &b, &o, NULL) || (o & 3)) { g_vpd.sk_ind_addr++; SKIPD(VKS_GUESTMEM, "indirect draw arguments at %#llx are not in placed guest RAM: skipped", (unsigned long long)ind); }
                           vk.vkCmdDrawIndirect(g_cb, b, o, 1, 16); } }
         else vk.vkCmdDraw(g_cb, (uint32_t)dw->count, inst, (uint32_t)dw->first, binst);
     } else {
@@ -3426,11 +3493,16 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             vin_bind(d); VBC.valid = 0;
             if (!sets_push(&lay, VK_PIPELINE_BIND_POINT_GRAPHICS, 0)) { g_skipped++; return; }
             ijoin = 0; ib = i_ib; io = i_io; it = i_it;
-        } else if (!vka_addr(di->ibuf, ind ? isz : isz * (uint64_t)(di->count > 0 ? di->count : 1), &ib, &io, NULL) || io % isz) SKIPD(VKS_GUESTMEM, "index buffer at %#llx is not in placed guest RAM: skipped", (unsigned long long)di->ibuf);
+        } else if (!vka_addr(di->ibuf, ind ? isz : isz * (uint64_t)(di->count > 0 ? di->count : 1), &ib, &io, NULL) || io % isz) { g_vpd.sk_ib_addr++; SKIPD(VKS_GUESTMEM, "index buffer at %#llx is not in placed guest RAM: skipped", (unsigned long long)di->ibuf); }
+        else if (vka_canon(di->ibuf) != di->ibuf) {
+            VkBuffer tb; VkDeviceSize to; uint64_t irun = vka_addr_run(di->ibuf, 1ull << 30, &tb, &to);
+            if (ind) { g_vpd.ib_vpool_ind++; vpd_note(VPD_IB, di->ibuf, 0, irun); }
+            else if (di->count > 0 && irun < isz * (uint64_t)di->count) { g_vpd.ib_trunc++; vpd_note(VPD_IB, di->ibuf, isz * (uint64_t)di->count, irun); }
+        }
         ib_bind(ib, io, it);
         if (ind) { VkBuffer b, cb; VkDeviceSize o, co;
                    if (mdi_n) { if (mdi_gpu && mdi_ranges(ind, mdi, mdi_n, mdi_st, 20, &b, &o, &cb, &co)) vk.vkCmdDrawIndexedIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st); else mdi_cpu(1, ind, mdi, mdi_n, mdi_st, mdi_gpu); }
-                   else { if (!vka_addr(ind, 20, &b, &o, NULL) || (o & 3)) SKIPD(VKS_GUESTMEM, "indirect draw arguments at %#llx are not in placed guest RAM: skipped", (unsigned long long)ind);
+                   else { if (!vka_addr(ind, 20, &b, &o, NULL) || (o & 3)) { g_vpd.sk_ind_addr++; SKIPD(VKS_GUESTMEM, "indirect draw arguments at %#llx are not in placed guest RAM: skipped", (unsigned long long)ind); }
                           vk.vkCmdDrawIndexedIndirect(g_cb, b, o, 1, 20); } }
         else if (istart) {   // the run's first draw: indirect, its instance count raised by the draws that join
             RUN.args[0] = (uint32_t)di->count; RUN.args[1] = 1; RUN.args[2] = 0; RUN.args[3] = (uint32_t)di->base_vertex; RUN.args[4] = 0;
