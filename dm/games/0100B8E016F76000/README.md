@@ -13,6 +13,7 @@ The global profile's keys:
 | Two frame-interval defaults (`0x591198`, `0x9bc128`) | `patches.py` | 60 fps as the game's own default, as the global build's. Single instructions, matched by what the code does: the first loads the mode right before the mode setter (`0x9c0590`), the second is the interval the present-interval function stores at the device's `+0x9c160` |
 | Frame rate (`DM_FPS_TARGET`, 30 or 60) | `hle_fpslock.c` `k_nier_dr` | the host sets the frame-interval mode at the display object's `+0x504` and the device's present interval, as for the global build. The display object is `main+0x192d600`, the target of the relocation of the slot the mode setter reads (`main+0x12c2d18`) |
 | `DYNAMIC_RESOLUTION` capability | `patches.py` | the launcher's **Dynamic resolution** (`DM_DYNAMIC_RESOLUTION`, off by default): the game's own controller may scale between 70 and 100 %. The host sets the preset minimum at `main+0x128f130`, the target of the relocation of the slot the function reads it through (`main+0x12c8500`), after checking the clamp (`0x9c0928`) and publish (`0x9c0938`) instructions and both floor cuts (`hle_fpslock.c` `k_nier_dr`) |
+| `game_env DM_DYNAMIC_RESOLUTION=1 DM_VK_SAFE_FLOAT=3` | [`game.tsv`](game.tsv), `hle_os.c`, `main.c` | `DM_DYNAMIC_RESOLUTION=1` (`hle_fpslock.c` `hle_game_env_get`) enables the 70–100% scale controller alongside default-on attachment feedback loops (`DM_VK_FB_LOOP`, `vka_dev.c`) to clear title screen / 3D map corruption on Android. `DM_VK_SAFE_FLOAT=3` (global default `0`; seeded into host env in `host_preload()` before `boot precompile`) enables `Sqrt`/`Log2` input guards and `[-64512, +64512]` / NaN->0 output sanitization against `B10G11R11` bloom artifacts |
 
 ## Files and shaders
 
@@ -23,13 +24,15 @@ The global profile's keys:
 
 - Reported in [PR #416](https://github.com/seedds/nxnative/pull/416), Mac (M1, 720p handheld mode): title, a new Easy game with auto-chips (name entry through `DM_KBD`), the opening flight, the ocean and the factory: 60 fps held for four minutes after the [lean geometry path](../../../docs/reference/shaders.md#passthrough-geometry-shaders-drawn-by-the-vertex-shader) (50 ms frames before it).
 - iPhone 15 Pro (player's report, handheld mode): 60 fps through most of the flight; the heaviest later scenes (1,100–2,070 draws a frame) fell to about 15 fps once the phone was thermally serious, with up to 28 ms of translation and 56 ms of GPU work a frame. The dynamic-resolution control was not yet in that build.
-
 - Current reconciliation: all 1,225 shaders and 96 mesh pairs build for Mac and iOS on chain `a78f966a7b38`, with a separate Asian-profile stamp. The shader inputs match the verified global package. The Asian executable and iPhone runtime were not locally retested for this reconciliation.
+- **Android (Turnip v27.0.0-R3, Adreno 650, commit `1854a0cf`, Docked 1080p and Handheld):** boot precompile `1,225 / 1,225` shaders (`VS 451`, `FS 984`, `CS 31`, `0 failed`), retype `138 / 138` (`0 failed`), variant manifest `22 / 22` (`0 failed`), `149` graphics + `12` compute pipelines (`0 failed`, zero skipped draws). Zero graphical artifacts in both Docked 1080p and Handheld modes, with ~30.8–32.0 ms p50 GPU busy at ~1,400 draws (matching baseline). Offline `spirv-val --target-env vulkan1.3` passed all 745 sanitized FS/CS modules produced from `dmsh_vk.lib`. Commit `427e94f1` subsequently scoped `DM_VK_SAFE_FLOAT=3` to `game.tsv` `game_env` (default `0` globally) and seeded `game_env` before `boot precompile`.
 
 ## Found on this game
 
 - [Passthrough geometry shaders drawn by the vertex shader](../../../docs/reference/shaders.md#passthrough-geometry-shaders-drawn-by-the-vertex-shader): the lean kernels, their hoisting, and the mesh draws (Resistance Camp on an M1: 21.2 → about 17 ms a frame).
 - [Controller haptic engines without advanced players](../../../docs/reference/services.md#controller-haptic-engines-without-advanced-players): a GameSir Super Nova on the iPhone.
+- [Format-changing texture-to-texture copies misdirected to raw `vkCmdCopyImage` (Android)](../../../docs/reference/rendering.md#format-changing-texture-to-texture-copies-misdirected-to-raw-vkcmdcopyimage-android): `B10G11R11_UFLOAT_PACK32` ↔ `R8G8B8A8_UNORM` colour corruption on the title screen and 3D map menu, resolved alongside default-on `DM_VK_FB_LOOP` and `DM_DYNAMIC_RESOLUTION=1`.
+- [SPIR-V `Sqrt`/`Log2` NaN guards and float output sanitization (Android)](../../../docs/reference/shaders.md#spir-v-sqrtlog2-nan-guards-and-float-output-sanitization-android): `DM_VK_SAFE_FLOAT=3` via `game_env`.
 
 ## Open
 
