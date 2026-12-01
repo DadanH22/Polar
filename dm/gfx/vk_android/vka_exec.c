@@ -1043,6 +1043,7 @@ void vka_clear_outside(const vka_pclear *c) {
         else clear_rect(im, im->f.vk, c->asp, c->lv, c->l0, c->nl, c->rc, &val);
     }
     vka_barrier(g_cb);
+    if (c->ci >= 0 && im->bc_has_alias) vka_tex_img_bc_sync(im, im->base + c->lv, c->l0, c->nl, g_cb);
 }
 static void clear_color(const p_clear_color *c) {
     vka_rp_prep_clear(&S.rt, S.has_rt);
@@ -1293,6 +1294,7 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     }
     g_stat_ops++;
     vka_barrier(g_cb);
+    if (to_tex && im->bc_has_alias) vka_tex_img_bc_sync(im, lv_tex, is3d ? (uint32_t)c->r.zoffset : l0 + (uint32_t)c->r.zoffset, (uint32_t)nz, g_cb);
 }
 // A scaled or mirrored depth copy into a format the driver has no blit destination for (vka_t2tpath.h T2T_DEPTH_DRAW): per layer, a full-viewport triangle over the destination
 // rectangle (the present's rot.vert, its texture coordinates an affine map onto the source rectangle, so a mirror is a negative scale) whose fragment shader samples the source
@@ -1421,6 +1423,7 @@ static void copy_t2t(const p_copy_t2t *c) {
     } else if (mr == 0) vka_img_written(d);
     g_stat_ops++;
     vka_barrier(g_cb);
+    if (d->bc_has_alias) vka_tex_img_bc_sync(d, dl_tex, d3 ? (uint32_t)c->dr.zoffset : dz0 + (uint32_t)c->dr.zoffset, (uint32_t)nz, g_cb);
 }
 
 // NVN2's DLSS (OP_DLSS, hle_nvn.c "NVN2's DLSS"): the network has no Vulkan counterpart, so the replay writes the output texture itself, so the game's post chain reads a

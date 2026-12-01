@@ -170,8 +170,9 @@ static void ibm_retire(VkBuffer buf, VkDeviceMemory mem) {
     ibm_retire_t *r = malloc(sizeof *r);
     if (r) { *r = (ibm_retire_t){buf, mem}; vka_after(vka_fence_last() + 1, ibm_destroy, r); }
 }
+static _Atomic int g_nibm_any;
 void vka_ib_vmap(uint64_t addr, uint64_t n) {
-    if (!n) return;
+    if (!n || !atomic_load_explicit(&g_nibm_any, memory_order_relaxed)) return;
     pthread_mutex_lock(&g_ibm_mu);
     uint64_t cap = vpool_ib_cap();
     for (int i = 0; i < g_nibm; i++) {
@@ -204,6 +205,7 @@ static void vpool_ib_sync(uint64_t addr) {
         if (g_nibm < NIBM) idx = g_nibm++;
         else { idx = 0; if (g_ibm[0].buf) ibm_retire(g_ibm[0].buf, g_ibm[0].mem); memset(&g_ibm[0], 0, sizeof g_ibm[0]); }
         g_ibm[idx].base = addr;
+        atomic_store_explicit(&g_nibm_any, 1, memory_order_release);
     }
     ibm_ent *e = &g_ibm[idx];
     if (nruns <= 1) {   // single contiguous chunk: zero-copy physical VkBuffer is sufficient
@@ -517,7 +519,7 @@ static VkDescriptorSet set_alloc(VkDescriptorSetLayout l) {
 static struct {
     int on, classic; VkRect2D area; uint32_t full_w, full_h, layers, samples; int area_cut;   // classic: begun as a VkRenderPass (DM_VK_CLASSIC_RP); area_cut: area narrowed by DM_VK_RP_AREA
     uint32_t ncolor; VkFormat cf[8]; uint8_t ckind[8]; VkFormat df, sf;
-    vka_img *cim[8]; uint32_t clv[8], cl0[8]; int nci;   // the colour attachments (DM_VK_NANSCAN)
+    vka_img *cim[8]; uint32_t clv[8], cl0[8], cln[8]; int nci;   // the colour attachments (DM_VK_NANSCAN, BC alias sync)
     p_set_rt rt; int has_rt;                             // the targets it was opened for: a later SET_RT of the same targets keeps it open
     uint32_t cnl[8], dnl; VkExtent2D cext[8], dext;      // each attachment's layers and level size (clears in the pass must cover what they would outside it)
     int swrite;                                          // a draw of the pass wrote memory (storage buffers or images, raw global stores, a geometry shader's claim)
@@ -792,6 +794,9 @@ void vka_rp_end(void) {
     vka_xp_ts(g_cb, 1);
     bcrt_flush();        // block-compressed targets drawn through shadows: their blocks back (bcrt_attach)
     msrt_flush();        // MSAA colour shadows for mixed-sample passes without the extension: resolved back (msrt_upgrade)
+    for (int i = 0; i < R.nci; i++)   // uncompressed 8/16 B/texel colour targets aliased by BC textures: sync written blocks
+        if (R.cim[i]->bc_has_alias)
+            vka_tex_img_bc_sync(R.cim[i], R.cim[i]->base + R.clv[i], R.cl0[i], R.cln[i], g_cb);
     if (UB.n) g_ub_gen++;
     ub_flush();          // inline uniform updates deferred during the pass: copied into placed guest RAM
     R.on = 0; vka_tex_feedback(NULL, NULL, 0);
@@ -975,7 +980,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         VkImageView v = vka_view(im, f.view, nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, lv, 1, l0, nl, NULL);
         if (!v) continue;
         ca[i].imageView = v; R.cf[i] = f.view; R.ckind[i] = f.kind; samples = im->samples; fb_im[nfb] = im; fb_lv[nfb++] = lv; s_im[i] = im; s_lv[i] = lv; s_nl[i] = nl;
-        R.cim[R.nci] = im; R.clv[R.nci] = lv; R.cl0[R.nci++] = l0;
+        R.cim[R.nci] = im; R.clv[R.nci] = lv; R.cl0[R.nci] = l0; R.cln[R.nci++] = nl;
         rt_peek("colour", i, t, im, lv, l0, nl);
         uint32_t lw = im->w >> lv ? im->w >> lv : 1, lh = im->h >> lv ? im->h >> lv : 1;
         R.cnl[i] = nl; R.cext[i] = (VkExtent2D){lw, lh};

@@ -346,6 +346,7 @@ typedef struct vka_img {
     uint8_t dcap;            // a sparse texture's dense image whose finer levels DM_VK_SPARSE_DENSE_MB left out (vka_tex.c dense_floor)
     struct vka_img *zold;    // the zero-shared image it left while a holder had it (vka_tex.c img_own): destroyed once holds drop to 0
     struct vka_img *bc_alias; // a BC texture's uncompressed block image: Vulkan has no storage or integer view of a compressed format, so image-slot bindings of the BC texture use it (vka_tex.c bc_storage_alias)
+    uint8_t bc_has_alias;    // fast-path flag: at least one live BC image aliases this uncompressed block-storage image's memory (vka_tex_img_bc_sync)
     // Large images (DM_VK_BIGIMG_MB, vka_tex.c "Large images"): draws that bound it for sampling, other textures found over its storage (the first serials)
     uint32_t nsamp, novl; uint64_t ovl[4];
     // A soft texture's image (vka_soft.h, profile tex_soft): base 1, its finest level left out; soft_saved: the storage bytes that level takes (the stats' soft line)
@@ -478,6 +479,7 @@ VkSampler vka_samp_default(void);                   // the sampler an unbound sa
 uint32_t vka_tex_fb_loop_take(void);                // attachment aspects sampled at an attached level of the open pass since the last call, then cleared
 void vka_tex_fb_loop_or(uint32_t mask);             // restore cached feedback loop aspects for a memoized stage write
 void vka_tex_id_bc_sync(int id, VkCommandBuffer cb);   // a storage image written by compute: copy its blocks into any aliased BC-compressed image over the same memory
+void vka_tex_img_bc_sync(vka_img *s, uint32_t lv0, uint32_t l0, uint32_t nl, VkCommandBuffer cb);   // an uncompressed block-storage image written by RP/copy/clear/compute: sync blocks to aliased BC images
 
 // ---------- Shaders (vka_shader.c) ----------
 // The game's Vulkan shader library, <pack>/shaders/v-<DMSH_VK_CHAIN>/dmsh_vk.lib (DM_VK_SHLIB overrides the path), loaded at the first program the replay resolves.

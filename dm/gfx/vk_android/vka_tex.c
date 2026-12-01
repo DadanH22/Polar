@@ -790,6 +790,7 @@ static gw_t *g_gw; static int g_ngw, g_gwcap; static uint64_t g_gwseq = 1, g_gw_
 static void gw_add(int kind, uint64_t dst, uint64_t n, uint64_t src, uint32_t value, const void *data) {
     if (!n) return;
     vka_tbuf_wrote(dst, n);   // (images of buffer textures over it are copied again at their next use)
+    vka_ib_vmap(dst, n);      // (vpool IB mirrors over it re-copy GPU-written indices on next indexed draw)
     pthread_mutex_lock(&g_tmu);
     if (g_ngw == g_gwcap) { g_gwcap = g_gwcap ? 2 * g_gwcap : 256; g_gw = realloc(g_gw, (size_t)g_gwcap * sizeof *g_gw); }
     if (kind == GW_OPAQUE)   // the same range again in this submission (a storage buffer bound by draw after draw): one entry, at the newest place
@@ -2125,6 +2126,7 @@ static vka_img *bc_storage_alias(vka_img *bc, int cls, VkCommandBuffer cb) {
         return NULL;
     }
     bc_alias_fill(bc, n, cb);
+    n->bc_has_alias = 1;
     bc->bc_alias = n;
     static _Atomic int noted;
     if (atomic_fetch_add(&noted, 1) < 8)
@@ -2252,9 +2254,11 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
         if (!im && t->mem && f.kind <= 2 && f.bw == 4 && f.bh == 4 && (f.bpb == 8 || f.bpb == 16) && VKA_ENV("DM_VK_BC_ALIAS", 1)) {
             int blk;
             for (vka_img *o = live_first(t->mem, &blk); o; o = live_next(o, t->mem, &blk)) {
-                if (o->gpu_owned && bc_alias_match(o, t->mem, &t->d, &f)) {
-                    bc_src = o; bc_src->refs++; bc_src->holds++;
-                    break;
+                if (bc_alias_match(o, t->mem, &t->d, &f)) {
+                    o->bc_has_alias = 1;
+                    if (!bc_src && o->gpu_owned) {
+                        bc_src = o; bc_src->refs++; bc_src->holds++;
+                    }
                 }
             }
         }
@@ -2272,6 +2276,12 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
             im = img_create(t, &f, soft ? soft_levels(d_levels_of(t)) : base);
             g_zwant = 0;
             if (im && soft) soft_note(im, t);   // (a soft texture: from level 1, "Soft textures" above)
+            if (im && t->mem && f.kind <= 2 && f.bw == 1 && f.bh == 1 && (f.bpb == 8 || f.bpb == 16) && VKA_ENV("DM_VK_BC_ALIAS", 1)) {
+                int blk;
+                for (vka_img *o = live_first(t->mem, &blk); o; o = live_next(o, t->mem, &blk)) {
+                    if (bc_alias_match_img(im, o)) { im->bc_has_alias = 1; break; }
+                }
+            }
         }
         if (im && !im->inited) {
             im->vmin = vmin;
@@ -3791,34 +3801,28 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     }
     return vw;
 }
-void vka_tex_id_bc_sync(int id, VkCommandBuffer cb) {
-    if (!cb || id <= 0 || !VKA_ENV("DM_VK_BC_ALIAS", 1)) return;
+void vka_tex_img_bc_sync(vka_img *s, uint32_t lv0, uint32_t l0, uint32_t nl, VkCommandBuffer cb) {
+    if (!cb || !s || !VKA_ENV("DM_VK_BC_ALIAS", 1)) return;
+    // Fast-path lock-free early-out: skip unless a BC alias exists (or s itself is a BC image with a storage alias).
+    if (!s->bc_alias && !s->bc_has_alias) return;
     pthread_mutex_lock(&g_tmu);
-    if (id <= 0 || id >= (int)TREG_ID_LIMIT) { pthread_mutex_unlock(&g_tmu); return; }
-    treg_ent *ep = treg_ptr(id); if (!ep || !ep->t.serial) { pthread_mutex_unlock(&g_tmu); return; }
-    treg_ent e = *ep;
-    smap_ent *se = map_get(e.t.serial);
-    vka_img *s = se ? se->im : NULL;
-    // A BC texture bound straight to a shader image slot writes its blocks through bc_storage_alias: copy that image back, not the unbindable BC image itself.
-    vka_img *blocks = s && s->bc_alias ? s->bc_alias : s;
+    vka_img *blocks = s->bc_alias ? s->bc_alias : s;
     if (!blocks || blocks->par || !blocks->mem || blocks->is_video || blocks->samples != 1 || blocks->f.kind > 2 || blocks->f.bw != 1 || blocks->f.bh != 1
         || (blocks->f.bpb != 8 && blocks->f.bpb != 16) || !(blocks->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || img_pool_dead(blocks)) {
         pthread_mutex_unlock(&g_tmu);
         return;
     }
-    const view_t *v = e.has_v ? &e.v : NULL;
-    uint32_t lv0 = v && v->set_levels ? v->base_level : 0;
-    int is3d = s->d.target == NVN_TEXTURE_TARGET_3D;
-    uint32_t dmax = is3d ? ((s->d.depth >> lv0) ? (s->d.depth >> lv0) : 1) : s->layers;
-    uint32_t l0 = v && v->set_layers ? v->min_layer : 0;
-    uint32_t nl = v && v->set_layers && v->nlayers ? v->nlayers : (l0 < dmax ? dmax - l0 : 1);
     vka_img *dsts[16]; int ndst = 0, lk;
-    for (vka_img *o = live_first(s->mem, &lk); o && ndst < 16; o = live_next(o, s->mem, &lk)) {
+    for (vka_img *o = live_first(blocks->mem, &lk); o && ndst < 16; o = live_next(o, blocks->mem, &lk)) {
         if (!bc_alias_match_img(blocks, o)) continue;
         o->refs++; o->holds++;
         dsts[ndst++] = o;
     }
-    if (!ndst) { pthread_mutex_unlock(&g_tmu); return; }
+    if (!ndst) {
+        if (!s->bc_alias) s->bc_has_alias = 0;   // all aliased BC images were evicted: re-enable fast-path skip until one is created
+        pthread_mutex_unlock(&g_tmu);
+        return;
+    }
     blocks->refs++; blocks->holds++;
     pthread_mutex_unlock(&g_tmu);
 
@@ -3850,6 +3854,26 @@ void vka_tex_id_bc_sync(int id, VkCommandBuffer cb) {
     if (any_copied) vka_barrier(cb);
     for (int k = 0; k < ndst; k++) vka_tex_drop(dsts[k]);
     vka_tex_drop(blocks);
+}
+void vka_tex_id_bc_sync(int id, VkCommandBuffer cb) {
+    if (!cb || id <= 0 || !VKA_ENV("DM_VK_BC_ALIAS", 1)) return;
+    pthread_mutex_lock(&g_tmu);
+    if (id <= 0 || id >= (int)TREG_ID_LIMIT) { pthread_mutex_unlock(&g_tmu); return; }
+    treg_ent *ep = treg_ptr(id); if (!ep || !ep->t.serial) { pthread_mutex_unlock(&g_tmu); return; }
+    treg_ent e = *ep;
+    smap_ent *se = map_get(e.t.serial);
+    vka_img *s = se ? se->im : NULL;
+    if (!s || (!s->bc_alias && !s->bc_has_alias)) { pthread_mutex_unlock(&g_tmu); return; }
+    const view_t *v = e.has_v ? &e.v : NULL;
+    uint32_t lv0 = v && v->set_levels ? v->base_level : 0;
+    int is3d = s->d.target == NVN_TEXTURE_TARGET_3D;
+    uint32_t dmax = is3d ? ((s->d.depth >> lv0) ? (s->d.depth >> lv0) : 1) : s->layers;
+    uint32_t l0 = v && v->set_layers ? v->min_layer : 0;
+    uint32_t nl = v && v->set_layers && v->nlayers ? v->nlayers : (l0 < dmax ? dmax - l0 : 1);
+    s->refs++; s->holds++;
+    pthread_mutex_unlock(&g_tmu);
+    vka_tex_img_bc_sync(s, lv0, l0, nl, cb);
+    vka_tex_drop(s);
 }
 vka_img *vka_tex_id_img(int id, VkCommandBuffer cb) {   // the image of texture ID id (DM_VK_NANSCAN), NULL = none
     pthread_mutex_lock(&g_tmu);
