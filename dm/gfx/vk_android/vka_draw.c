@@ -3177,6 +3177,75 @@ static void rd_run(const vka_dstate *d) {
     } else if (g_rd_prev && !R.on && VKA_ENV("DM_VK_RD_TOUCH", 0)) rd_touch();
     g_rd_prev = rd;
 }
+typedef struct { VkBuffer buf; VkDeviceMemory mem; uint64_t frame, fs, addr; uint32_t bytes, binding, fmt; int tid, is_ind; } diag_snap_t;
+static void diag_snap_cb(void *a) {
+    diag_snap_t *s = a;
+    void *mp = NULL;
+    if (!vk.vkMapMemory(V.dev, s->mem, 0, s->bytes, 0, &mp) && mp) {
+        const uint32_t *w = (const uint32_t *)mp;
+        if (s->is_ind) {
+            uint32_t n = s->bytes / 20u;
+            VLOG("ind dump: frame %llu fragment %016llx addr=%#llx (%u x 20B commands):", (unsigned long long)s->frame, (unsigned long long)s->fs, (unsigned long long)s->addr, n);
+            for (uint32_t i = 0; i < n; i += 8) {
+                char line[512]; size_t o = 0;
+                for (uint32_t j = i; j < i + 8 && j < n && o < sizeof line; j++) {
+                    const uint32_t *c = w + j * 5;
+                    o += (size_t)snprintf(line + o, sizeof line - o, " [%u]:%u/%u/%u/%u(%u)", j, c[0], c[1], c[2], c[3], c[4]);
+                }
+                VLOG("ind dump:%s", line);
+            }
+        } else {
+            uint32_t nw = s->bytes / 4u, nz = 0, mx = 0;
+            for (uint32_t i = 0; i < nw; i++) if (w[i]) { nz++; if (w[i] > mx) mx = w[i]; }
+            VLOG("tex stats tbuf: frame %llu fragment %016llx binding %u tid %d fmt %#x (%u words): nz=%u (%.1f%%) max=%#x w[0..3]=%08x %08x %08x %08x",
+                 (unsigned long long)s->frame, (unsigned long long)s->fs, s->binding, s->tid, s->fmt, nw, nz, nw ? 100.0 * nz / (double)nw : 0.0, mx,
+                 nw > 0 ? w[0] : 0, nw > 1 ? w[1] : 0, nw > 2 ? w[2] : 0, nw > 3 ? w[3] : 0);
+        }
+        vk.vkUnmapMemory(V.dev, s->mem);
+    }
+    vk.vkDestroyBuffer(V.dev, s->buf, NULL);
+    vk.vkFreeMemory(V.dev, s->mem, NULL);
+    free(s);
+}
+static void diag_snap_record(uint64_t fs, uint64_t addr, uint32_t bytes, uint32_t binding, int tid, uint32_t fmt, int is_ind) {
+    if (!g_cb || !addr || bytes < 4) return;
+    VkBuffer sb = VK_NULL_HANDLE; VkDeviceSize so = 0;
+    uint64_t run = vka_addr_run(addr, bytes, &sb, &so);
+    if (run < 4) return;
+    if (run < bytes) bytes = (uint32_t)(run & ~3ull);
+    VkBuffer db = VK_NULL_HANDLE; VkDeviceMemory dm = VK_NULL_HANDLE;
+    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkResult r = vk.vkCreateBuffer(V.dev, &bci, NULL, &db);
+    if (!r) {
+        VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, db, &mr);
+        uint32_t ty = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = ty};
+        r = ty == UINT32_MAX ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vk.vkAllocateMemory(V.dev, &ai, NULL, &dm);
+        if (!r) r = vk.vkBindBufferMemory(V.dev, db, dm, 0);
+    }
+    diag_snap_t *s = !r ? calloc(1, sizeof *s) : NULL;
+    if (r || !s) { if (db) vk.vkDestroyBuffer(V.dev, db, NULL); if (dm) vk.vkFreeMemory(V.dev, dm, NULL); free(s); return; }
+    uint64_t vka_frame(void);
+    *s = (diag_snap_t){db, dm, vka_frame(), fs, addr, bytes, binding, fmt, tid, is_ind};
+    vka_barrier(g_cb);
+    VkBufferCopy cp = {so, 0, bytes};
+    vk.vkCmdCopyBuffer(g_cb, sb, db, 1, &cp);
+    vka_barrier(g_cb);
+    vka_after(vka_fence_last() + 1, diag_snap_cb, s);
+}
+static int ind_dump_hit(uint64_t fs) {
+    static int done;
+    if (done || !fs || vka_enc_on()) return 0;
+    const char *e = getenv("DM_VK_IND_DUMP");
+    if (!e || !*e) return 0;
+    uint64_t want = strtoull(e, NULL, 16);
+    if (!want || want != fs) return 0;
+    uint64_t vka_frame(void);
+    if (vka_frame() < (uint64_t)VKA_ENV("DM_VK_TEX_STATS_FROM", 0)) return 0;
+    done = 1;
+    return 1;
+}
+
 static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const p_draw *dw, const p_draw_idx *di) {
     if (!g_cb || !draws_on() || !statics()) { g_skipped++; return; }
     { uint64_t vka_frame(void); vpd_tick(vka_frame()); }
@@ -3367,6 +3436,21 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         if (tstats) m = texstats_table(&d->b, sh[1]->key, g_res, n, ims, bs, ts, m, 64);   // DM_VK_TEX_STATS_TABLE: the record table's bindless textures too
         int on = R.on; vka_rp_end(); (void)on;
         vka_nan_inputs(g_cb, ims, bs, ts, m, tstats);
+        if (tstats) {   // Also snapshot target-10 buffer texture inputs (D8/DA/DC/DE) on GPU timeline
+            for (int i = 0; i < n; i++) if (g_res[i].what == VKA_R_TEX && g_res[i].tid && vka_tex_id_is_buffer(g_res[i].tid)) {
+                uint64_t ba = 0; uint32_t elems = 0; int bf = 0; vka_fmt vf;
+                if (vka_tex_id_buffer(g_res[i].tid, &ba, &elems, &bf) && vka_fmt_of(bf, &vf) && elems && vf.bpb) {
+                    uint64_t nb = (uint64_t)elems * vf.bpb;
+                    if (nb > (1u << 20)) nb = 1u << 20;
+                    nb &= ~3ull;
+                    if (nb >= 4) diag_snap_record(tstats, ba, (uint32_t)nb, g_res[i].binding, g_res[i].tid, (uint32_t)bf, 0);
+                }
+            }
+        }
+    }
+    if (sh[1] && ind && ind_dump_hit(sh[1]->key)) {
+        vka_rp_end();
+        diag_snap_record(sh[1]->key, ind, 39u * 20u, 0, 0, 0, 1);
     }
     if (!rp_begin(rt, has_rt, sc, has_sc, d)) { g_skipped++; return; }
     if ((R.df || R.sf) && !R.dread && (ds_checked ? ds_val : depth_sampled(sh, d))) R.dread = 1;
