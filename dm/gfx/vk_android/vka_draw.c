@@ -1937,7 +1937,10 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             if (r[i].desc != VK_DESCRIPTOR_TYPE_SAMPLER) {
                 int tid = r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG ? r[i].tid : 0;
                 if (tid && vka_tex_id_is_buffer(tid)) {   // a buffer texture read as an image: its copy (vka_tbuf.c, made in make_images); as a storage image, not done
-                    if (!storage) v = vka_tbuf_image_view(tid, r[i].dim);
+                    if (!storage) {
+                        v = vka_tbuf_image_view(tid, r[i].dim);
+                        if (!v && VKA_ENV("DM_VK_TBUF", 1)) VRED_ONCE("shader %016llx binding %u: buffer texture ID %d (dim %#x) has no image view: it reads as zeros", (unsigned long long)sh->key, r[i].binding, tid, r[i].dim);
+                    }
                     else { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8) VRED("shader %016llx binding %u: buffer texture ID %d bound as a storage image: not done, it reads and writes nothing", (unsigned long long)sh->key, r[i].binding, tid); }
                     if (!v && !V.null_desc) v = placeholder(r[i].dim, storage);
                     if (!v && !V.null_desc) { VRED_ONCE("an unbound image of shape %#x and no null descriptors: the draw is skipped", r[i].dim); g_skip_dev[VKS_FEATURE]++; return 0; }
@@ -3301,6 +3304,10 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     // Images first used by this draw are made (cleared or uploaded) outside the render pass, then the pass opens over the bound targets
     PT(2);
     walk_all(d, sh);
+    // Run tex_masks() BEFORE make_images() so integer-retyped buffer textures (e.g. deferred lighting UINT FETCH1D)
+    // have DMSH_VK_DIM_UINT/SINT set on r[i].dim before vka_tbuf_refresh() creates and copies their VkImageView.
+    uint64_t tu[5] = {0}, ts[5] = {0};
+    tex_masks(sh, tu, ts);
     {   // DM_VK_BIND_LOG: a draw whose vertex or pixel shader is one of those keys logs its stages' bindings too, as a dispatch does (the first 12 draws in all)
         static _Atomic int nb; int hit = bind_log_hit(sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0);
         if (hit && atomic_fetch_add(&nb, 1) < 12)
@@ -3340,7 +3347,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     d->b.samples = R.samples;
     vka_gkey k; memset(&k, 0, V.vin_dyn ? offsetof(vka_gkey, va) : sizeof k);   // (va, vb: only without vertex input dynamic state, vin_build; the pipeline lookup reads no further then)
     k.ncolor = (uint8_t)R.ncolor; k.samples = (uint8_t)R.samples; k.dfmt = R.df; k.sfmt = R.sf;
-    tex_masks(sh, k.tex_u, k.tex_s);
+    memcpy(k.tex_u, tu, sizeof k.tex_u); memcpy(k.tex_s, ts, sizeof k.tex_s);
     if (g_fs_sub) { int rg = vka_shader_tex_range(g_fs_sub);   // a texture retype starts from the library's module, not the moved inputs: not drawn (the colour draw then tests LEQUAL)
                     if (rg >= 0 && rg < 5 && (k.tex_u[rg] | k.tex_s[rg])) { VRED_ONCE("mesh_prepass_cut: the prepass's pixel shader %016llx reads integer textures: its depth not drawn", (unsigned long long)g_fs_sub->key); return; } }
     k.topo = mesh ? 0 : (uint8_t)topo_class(topo);
