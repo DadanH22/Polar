@@ -2292,236 +2292,223 @@ oom:
     free(sites); free(site_gop); free(site_is_vec); free(tmp_ids); free(comp_ids); free(is_vecf); free(vcomp); free(o.w); snprintf(err, errn, "out of memory"); return NULL;
 }
 
-// Sanitize a fragment/compute shader's float colour/depth outputs and float image writes: kill NaN to 0.0 (OpFOrdEqual+OpSelect),
+// Sanitize a fragment/compute shader's float colour outputs and float image writes: kill NaN to 0.0 (OpFOrdEqual+OpSelect),
 // then symmetrically clamp to [-64512.0,+64512.0] via two OpSelect pairs so B10G11R11_UFLOAT_PACK32 cannot overflow to Inf and
 // signed G-Buffer targets keep negative values. Pure core SPIR-V: zero dependency on GLSL.std.450.
-// Covers: direct OpStore(out_var, val), OpStore(access_chain_result, val) where the chain is rooted at a non-BuiltIn float
+// Covers: direct OpStore(out_var, val), OpStore(access_chain_result, val) where the chain is rooted at a non-BuiltIn
 // Output variable, and OpImageWrite(img, coord, texel, ...) with float texel (word 3 rewritten).
-// Skips BuiltIn outputs (FragDepth etc.) and integer outputs/images. Scalar and float-vector operands.
+// Skips BuiltIn outputs (FragDepth etc.) and integer outputs/images. Scalar and float-vector (vec2/vec3/vec4) operands.
 // A malloc'd copy (*out_nw words; *changed), NULL with err empty when nothing to change.
+static int san_is_non_result_op(uint32_t op) {
+    switch (op) {
+    case 0:    // OpNop
+    case 8:    // OpLine
+    case 54:   // OpFunction
+    case 56:   // OpFunctionEnd
+    case 62:   // OpStore
+    case 63:   // OpCopyMemory
+    case 64:   // OpCopyMemorySized
+    case 99:   // OpImageWrite
+    case 218:  // OpEmitVertex
+    case 219:  // OpEndPrimitive
+    case 220:  // OpEmitStreamVertex
+    case 221:  // OpEndStreamPrimitive
+    case 224:  // OpControlBarrier
+    case 225:  // OpMemoryBarrier
+    case 228:  // OpAtomicStore
+    case 239:  // OpAtomicFlagClear
+    case 246:  // OpLoopMerge
+    case 247:  // OpSelectionMerge
+    case 248:  // OpLabel
+    case 249:  // OpBranch
+    case 250:  // OpBranchConditional
+    case 251:  // OpSwitch
+    case 252:  // OpKill
+    case 253:  // OpReturn
+    case 254:  // OpReturnValue
+    case 255:  // OpUnreachable
+    case 256:  // OpLifetimeStart
+    case 257:  // OpLifetimeStop
+    case 260:  // OpGroupWaitEvents
+    case 317:  // OpNoLine
+    case 319:  // OpMemoryNamedBarrier
+    case 4416: // OpTerminateInvocation
+    case 5380: // OpDemoteToHelperInvocation
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 uint32_t *vka_spv_sanitize_outputs(const uint32_t *w, size_t nw, size_t *out_nw, int *changed, char *err, size_t errn) {
-    enum { OpTypeBool = 20, OpTypeFloat = 22, OpTypeVector = 23, OpTypePointer = 32, OpVariable = 59,
-           OpStore = 62, OpDecorate = 71, OpAccessChain = 65, OpInBoundsAccessChain = 66,
-           OpExtInst = 12, OpConstant = 43, OpConstantComposite = 44, OpFunction = 54,
-           OpSelect = 169, OpFOrdEqual = 180, OpFOrdGreaterThan = 186, OpFOrdLessThan = 184,
-           OpImageWrite = 99 };
+    enum { OpConstantNull = 46, OpFOrdEqual = 180, OpFOrdLessThan = 184, OpFOrdGreaterThan = 186 };
+    typedef struct { size_t off; uint8_t is_img; uint8_t ncomp; uint32_t vtype; } san_site_t;
     *changed = 0; if (err) err[0] = 0;
     if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
     uint32_t bound = w[3], ftype = 0, bt = 0; size_t first_fn = nw;
-    // out_ncomp[vid] = component count (1-4) for float Output variable vid, 0 otherwise; out_builtin[vid] = 1
-    uint8_t *out_ncomp = calloc(bound, 1); uint8_t *out_builtin = calloc(bound, 1);
-    // ac_base[id] = Output variable ID if id is OpAccessChain/OpInBoundsAccessChain rooted at that Output var
-    uint32_t *ac_base = calloc(bound, sizeof *ac_base);
-    // type_ncomp[tid] = component count if tid is float/vecN<float>, 0 otherwise; type_ncomp[ftype] = 1
+    uint32_t fvec_type[5] = {0}, existing_bv[5] = {0};
     uint8_t *type_ncomp = calloc(bound, 1);
-    // id_type[id] = type ID of value id (for OpImageWrite texel check)
+    uint32_t *ptr_pointee = calloc(bound, sizeof *ptr_pointee);
+    uint8_t *out_var = calloc(bound, 1);
+    uint32_t *var_pointee = calloc(bound, sizeof *var_pointee);
+    uint8_t *out_builtin = calloc(bound, 1);
+    uint8_t *is_out_ptr = calloc(bound, 1);
+    uint32_t *out_ptr_elem = calloc(bound, sizeof *out_ptr_elem);
     uint32_t *id_type = calloc(bound, sizeof *id_type);
-    // bv_type[ncomp] = OpTypeVector(OpTypeBool, ncomp) result ID (existing or allocated), index 1-4
-    uint32_t *bv_type = calloc(5, sizeof *bv_type);
-    // existing_bv[ncomp] = pre-existing OpTypeVector(OpTypeBool, ncomp) result ID from the module, 0 if none
-    uint32_t *existing_bv = calloc(5, sizeof *existing_bv);
-    if (!out_ncomp || !out_builtin || !ac_base || !type_ncomp || !id_type || !bv_type || !existing_bv) {
-        free(out_ncomp); free(out_builtin); free(ac_base); free(type_ncomp); free(id_type); free(bv_type); free(existing_bv);
-        snprintf(err, errn, "out of memory"); return NULL;
+    san_site_t *sites = NULL; size_t ns = 0, sites_cap = 0;
+    vec_t o = {0}; uint32_t *res = NULL;
+    if (!type_ncomp || !ptr_pointee || !out_var || !var_pointee || !out_builtin || !is_out_ptr || !out_ptr_elem || !id_type) {
+        snprintf(err, errn, "out of memory"); goto cleanup;
     }
-    // First pass: type info, Output variables, BuiltIn decoration, AccessChain bases, value types
+
+    // Pass 1: declarations, Output variables, BuiltIn decorations, AccessChain pointees, and SSA value types
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
-        if (!len || i + len > nw) {
-            free(out_ncomp); free(out_builtin); free(ac_base); free(type_ncomp); free(id_type); free(bv_type); free(existing_bv);
-            snprintf(err, errn, "bad instruction at word %zu", i); return NULL;
-        }
-        if (op == OpTypeFloat && len >= 3 && w[i + 2] == 32) { ftype = w[i + 1]; type_ncomp[w[i + 1]] = 1; }
-        else if (op == OpTypeBool && len == 2) bt = w[i + 1];
-        else if (op == OpTypeVector && len == 4 && w[i + 1] < bound && w[i + 2] == bt && w[i + 3] >= 1 && w[i + 3] <= 4)
-            existing_bv[w[i + 3]] = w[i + 1];   // pre-existing OpTypeVector(OpTypeBool, N)
-        else if (op == OpTypeVector && len >= 4 && w[i + 1] < bound && w[i + 2] == ftype && w[i + 3] >= 1 && w[i + 3] <= 4)
-            type_ncomp[w[i + 1]] = (uint8_t)w[i + 3];
-        else if (op == OpVariable && len >= 4 && w[i + 3] == SCOutput && w[i + 1] < bound && w[i + 2] < bound) {
-            uint32_t vid = w[i + 2], ptid = w[i + 1];
-            // Find pointee type of this pointer type
-            for (size_t j = 5; j < nw;) {
-                uint32_t op2 = w[j] & 0xffff, len2 = w[j] >> 16;
-                if (op2 == OpTypePointer && len2 == 4 && w[j + 1] == ptid && w[j + 3] < bound) {
-                    if (type_ncomp[w[j + 3]]) out_ncomp[vid] = type_ncomp[w[j + 3]];
-                    break;
-                }
-                j += len2;
-            }
-        } else if (op == OpDecorate && len >= 4 && w[i + 2] == DecBuiltIn && w[i + 1] < bound)
+        if (!len || i + len > nw) { snprintf(err, errn, "bad instruction at word %zu", i); goto cleanup; }
+        if (op == OpTypeFloat && len >= 3 && w[i + 2] == 32 && w[i + 1] < bound) {
+            ftype = w[i + 1]; fvec_type[1] = ftype; type_ncomp[ftype] = 1;
+        } else if (op == OpTypeBool && len == 2 && w[i + 1] < bound) {
+            bt = w[i + 1];
+        } else if (op == OpTypeVector && len >= 4 && w[i + 1] < bound && w[i + 3] >= 2 && w[i + 3] <= 4) {
+            uint32_t n = w[i + 3];
+            if (bt && w[i + 2] == bt) existing_bv[n] = w[i + 1];
+            if (ftype && w[i + 2] == ftype) { fvec_type[n] = w[i + 1]; type_ncomp[w[i + 1]] = (uint8_t)n; }
+        } else if (op == OpTypePointer && len == 4 && w[i + 1] < bound && w[i + 3] < bound) {
+            ptr_pointee[w[i + 1]] = w[i + 3];
+        } else if (op == OpVariable && len >= 4 && w[i + 3] == SCOutput && w[i + 1] < bound && w[i + 2] < bound) {
+            uint32_t vid = w[i + 2];
+            out_var[vid] = 1;
+            var_pointee[vid] = ptr_pointee[w[i + 1]];
+        } else if (op == OpDecorate && len >= 4 && w[i + 2] == DecBuiltIn && w[i + 1] < bound) {
             out_builtin[w[i + 1]] = 1;
-        else if (op == OpFunction && first_fn == nw) first_fn = i;
-        else if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4 && w[i + 2] < bound && w[i + 3] < bound) {
-            // w[i+3] = base object; if it's an Output variable, this chain derives from it
-            if (out_ncomp[w[i + 3]]) ac_base[w[i + 2]] = w[i + 3];
-        }
-        // Track value types broadly for OpImageWrite texel check
-        else if (len >= 4 && w[i + 2] < bound)
-            id_type[w[i + 2]] = w[i + 1];
-        i += len;
-    }
-    if (!ftype || first_fn == nw) {
-        free(out_ncomp); free(out_builtin); free(ac_base); free(type_ncomp); free(id_type); free(bv_type); free(existing_bv);
-        return NULL;
-    }
-    // Collect sites: OpStore to float non-BuiltIn Output variable (direct or via AccessChain);
-    // OpImageWrite with float texel
-    size_t *sites = NULL, ns = 0; uint8_t *site_is_img = NULL;
-    for (size_t i = 5; i < nw;) {
-        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
-        if (op == OpStore && len >= 3 && w[i + 1] < bound) {
-            uint32_t src_var = 0;
-            if (out_ncomp[w[i + 1]]) src_var = w[i + 1];          // direct store to Output variable
-            else if (ac_base[w[i + 1]]) src_var = ac_base[w[i + 1]]; // store via AccessChain rooted at Output var
-            if (src_var && !out_builtin[src_var]) {
-                size_t *p = realloc(sites, (ns + 1) * sizeof *sites); if (!p) { free(sites); free(site_is_img);
-                    free(out_ncomp); free(out_builtin); free(ac_base); free(type_ncomp); free(id_type); free(bv_type); free(existing_bv);
-                    snprintf(err, errn, "out of memory"); return NULL; }
-                sites = p;
-                uint8_t *q = realloc(site_is_img, (ns + 1) * sizeof *site_is_img); if (!q) { free(sites); free(site_is_img);
-                    free(out_ncomp); free(out_builtin); free(ac_base); free(type_ncomp); free(id_type); free(bv_type); free(existing_bv);
-                    snprintf(err, errn, "out of memory"); return NULL; }
-                site_is_img = q;
-                sites[ns] = i; site_is_img[ns] = 0; ns++;
+        } else if (op == OpFunction && first_fn == nw) {
+            first_fn = i;
+        } else if (first_fn == nw) {
+            if ((op == OpConstant || op == OpConstantComposite || op == OpConstantNull || op == OpUndef ||
+                 op == OpSpecConstant || op == OpSpecConstantComposite || op == OpSpecConstantOp) &&
+                len >= 3 && w[i + 1] < bound && w[i + 2] < bound && type_ncomp[w[i + 1]]) {
+                id_type[w[i + 2]] = w[i + 1];
             }
-        } else if (op == OpImageWrite && len >= 4 && w[i + 2] < bound && id_type[w[i + 2]] < bound && type_ncomp[id_type[w[i + 2]]]) {
-            size_t *p = realloc(sites, (ns + 1) * sizeof *sites); if (!p) { free(sites); free(site_is_img);
-                free(out_ncomp); free(out_builtin); free(ac_base); free(type_ncomp); free(id_type); free(bv_type); free(existing_bv);
-                snprintf(err, errn, "out of memory"); return NULL; }
-            sites = p;
-            uint8_t *q = realloc(site_is_img, (ns + 1) * sizeof *site_is_img); if (!q) { free(sites); free(site_is_img);
-                free(out_ncomp); free(out_builtin); free(ac_base); free(type_ncomp); free(id_type); free(bv_type); free(existing_bv);
-                snprintf(err, errn, "out of memory"); return NULL; }
-            site_is_img = q;
-            sites[ns] = i; site_is_img[ns] = 1; ns++;
+        } else { // inside functions (i > first_fn)
+            if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4 &&
+                w[i + 1] < bound && w[i + 2] < bound && w[i + 3] < bound) {
+                uint32_t base = w[i + 3];
+                if ((out_var[base] && !out_builtin[base]) || is_out_ptr[base]) {
+                    is_out_ptr[w[i + 2]] = 1;
+                    out_ptr_elem[w[i + 2]] = ptr_pointee[w[i + 1]];
+                }
+            } else if (!san_is_non_result_op(op) && len >= 3 && w[i + 1] < bound && w[i + 2] < bound && type_ncomp[w[i + 1]]) {
+                id_type[w[i + 2]] = w[i + 1];
+            }
         }
         i += len;
     }
-    if (!ns) { free(sites); free(site_is_img); free(out_ncomp); free(out_builtin); free(ac_base); free(type_ncomp); free(id_type); free(bv_type); free(existing_bv); return NULL; }
-    // Allocate ALL IDs via cid: neg_const, pos_const, zer_const at bound..bound+2; bool type if missing
-    uint32_t neg_id = bound, pos_id = bound + 1, zer_id = bound + 2;
-    uint32_t cid = bound + 3;
-    int mk_bt = !bt;
-    if (!bt) { bt = cid++; }
-    // Per site: isnan(1), v1(1), gt_hi(1), v2(1), lt_lo(1), v3(1) = 6 result IDs
-    // Vector sites: OpTypeVector(bt, bvec, ncomp) (1 ID if not existing), vector neg/pos/zer composites (3 IDs each)
-    for (size_t k = 0; k < ns; k++) {
-        uint8_t ncomp;
-        if (site_is_img[k]) {
-            uint32_t texel_id = w[sites[k] + 2];
-            ncomp = type_ncomp[id_type[texel_id]];
-        } else {
-            uint32_t src_var = out_ncomp[w[sites[k] + 1]] ? w[sites[k] + 1] : ac_base[w[sites[k] + 1]];
-            ncomp = out_ncomp[src_var];
+    if (!ftype || first_fn == nw) goto cleanup;
+
+    // Pass 2: collect sites & mark needed component counts (1..4)
+    int need_ncomp[5] = {0};
+    for (size_t i = first_fn; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        uint8_t is_img = 0, ncomp = 0; uint32_t elem = 0;
+        if (op == OpStore && len >= 3 && w[i + 1] < bound) {
+            uint32_t ptr = w[i + 1];
+            if (out_var[ptr] && !out_builtin[ptr]) elem = var_pointee[ptr];
+            else if (is_out_ptr[ptr]) elem = out_ptr_elem[ptr];
+            if (elem < bound) ncomp = type_ncomp[elem];
+        } else if (op == OpImageWrite && len >= 4 && w[i + 3] < bound) {
+            is_img = 1;
+            elem = id_type[w[i + 3]];
+            if (elem < bound) ncomp = type_ncomp[elem];
         }
-        cid += 6; // isnan, v1, gt_hi, v2, lt_lo, v3
-        if (ncomp > 1) {
-            if (!existing_bv[ncomp] && !bv_type[ncomp]) { bv_type[ncomp] = cid++; } // allocate bool vector type
-            cid += 3; // vector neg/pos/zer composites
+        if (ncomp >= 1 && ncomp <= 4) {
+            if (ns == sites_cap) {
+                size_t nc = sites_cap ? 2 * sites_cap : 16;
+                san_site_t *p = realloc(sites, nc * sizeof *sites);
+                if (!p) goto oom;
+                sites = p; sites_cap = nc;
+            }
+            sites[ns++] = (san_site_t){i, is_img, ncomp, elem};
+            need_ncomp[ncomp] = 1;
         }
+        i += len;
     }
-    vec_t o = {0}; size_t si = 0;
+    if (!ns) goto cleanup;
+
+    // Pre-allocate global IDs ONCE per needed component count (n = 2..4)
+    uint32_t cid = bound;
+    uint32_t neg_id = cid++, pos_id = cid++, zer_id = cid++;
+    int mk_bt = !bt;
+    if (mk_bt) bt = cid++;
+    uint32_t bv_type[5] = {0}, vneg_id[5] = {0}, vpos_id[5] = {0}, vzer_id[5] = {0};
+    int mk_bv[5] = {0};
+    for (int n = 2; n <= 4; n++) {
+        if (!need_ncomp[n]) continue;
+        if (existing_bv[n]) { bv_type[n] = existing_bv[n]; mk_bv[n] = 0; }
+        else { bv_type[n] = cid++; mk_bv[n] = 1; }
+        vneg_id[n] = cid++;
+        vpos_id[n] = cid++;
+        vzer_id[n] = cid++;
+    }
+
+    // Emit rewritten module
+    size_t si = 0;
     if (!put_n(&o, w, 5)) goto oom;
     for (size_t i = 5; i < nw;) {
         uint32_t len = w[i] >> 16;
         if (i == first_fn) {
-            // Emit scalar OpConstants BEFORE any OpConstantComposite referencing them
-            uint32_t neg[] = {4u << 16 | OpConstant, ftype, neg_id, 0xc77c0000u};   // -64512.0
+            uint32_t neg[] = {4u << 16 | OpConstant, ftype, neg_id, 0xc77c0000u}; // -64512.0
             uint32_t pos[] = {4u << 16 | OpConstant, ftype, pos_id, 0x477c0000u}; // +64512.0
-            uint32_t zer[] = {4u << 16 | OpConstant, ftype, zer_id, 0};         // 0.0
+            uint32_t zer[] = {4u << 16 | OpConstant, ftype, zer_id, 0u};          // 0.0
             if (!put_n(&o, neg, 4) || !put_n(&o, pos, 4) || !put_n(&o, zer, 4)) goto oom;
-            // Emit OpTypeBool if missing (must come before OpTypeVector(bool, N))
             if (mk_bt) { uint32_t b[] = {2u << 16 | OpTypeBool, bt}; if (!put_n(&o, b, 2)) goto oom; }
-            // Emit OpTypeVector(OpTypeBool, N) for each vector site (reuse existing, never duplicate)
-            for (size_t k = 0; k < ns; k++) {
-                uint8_t ncomp;
-                if (site_is_img[k]) {
-                    uint32_t texel_id = w[sites[k] + 2];
-                    ncomp = type_ncomp[id_type[texel_id]];
-                } else {
-                    uint32_t src_var = out_ncomp[w[sites[k] + 1]] ? w[sites[k] + 1] : ac_base[w[sites[k] + 1]];
-                    ncomp = out_ncomp[src_var];
+            for (int n = 2; n <= 4; n++) {
+                if (!need_ncomp[n]) continue;
+                if (mk_bv[n]) {
+                    uint32_t bvt[] = {4u << 16 | OpTypeVector, bv_type[n], bt, (uint32_t)n};
+                    if (!put_n(&o, bvt, 4)) goto oom;
                 }
-                if (ncomp > 1) {
-                    uint32_t bv = existing_bv[ncomp] ? existing_bv[ncomp] : bv_type[ncomp];
-                    if (!existing_bv[ncomp]) {
-                        uint32_t bvt[] = {4u << 16 | OpTypeVector, bv, bt, ncomp};
-                        if (!put_n(&o, bvt, 4)) goto oom;
-                    }
+                uint32_t cids[3] = {vneg_id[n], vpos_id[n], vzer_id[n]};
+                uint32_t sids[3] = {neg_id, pos_id, zer_id};
+                for (int c = 0; c < 3; c++) {
+                    uint32_t cc[7] = {(uint32_t)((3 + n) << 16 | OpConstantComposite), fvec_type[n], cids[c]};
+                    for (int k = 0; k < n; k++) cc[3 + k] = sids[c];
+                    if (!put_n(&o, cc, (size_t)(3 + n))) goto oom;
                 }
             }
         }
-        if (si < ns && sites[si] == i) {
-            uint32_t val_id, ptr_or_img_id, ncomp;
-            if (site_is_img[si]) {
-                ptr_or_img_id = w[i + 1];
-                val_id = w[i + 2];   // OpImageWrite texel at word 3 (index 2)
-                ncomp = type_ncomp[id_type[val_id]];
-            } else {
-                uint32_t src_var = out_ncomp[w[i + 1]] ? w[i + 1] : ac_base[w[i + 1]];
-                ptr_or_img_id = w[i + 1];
-                val_id = w[i + 2];
-                ncomp = out_ncomp[src_var];
-            }
-            // bool condition type: scalar bt or bvecN
-            uint32_t bcond;
-            uint32_t vtype;
-            if (ncomp == 1) { bcond = bt; vtype = ftype; }
-            else {
-                uint32_t bv = existing_bv[ncomp] ? existing_bv[ncomp] : bv_type[ncomp];
-                if (!bv) { si++; continue; }
-                bcond = bv;
-                // Find the float vector type ID for this ncomp
-                vtype = 0;
-                for (uint32_t t = 1; t < bound; t++) { if (type_ncomp[t] == ncomp) { vtype = t; break; } }
-                if (!vtype) { si++; continue; }
-            }
-            // Scalar constants for scalar sites; for vector sites we skip (composite ID tracking not implemented)
-            if (ncomp > 1) { si++; continue; }
-            uint32_t neg_c = neg_id, pos_c = pos_id, zer_c = zer_id;
-            uint32_t isnan = cid++, v1 = cid++, gth = cid++, v2 = cid++, lth = cid++, v3 = cid++;
-            // isnan = OpFOrdEqual(bcond, isnan, val_id, val_id)      [5 words]
-            uint32_t isn[] = {5u << 16 | OpFOrdEqual, bcond, isnan, val_id, val_id};
-            // v1 = OpSelect(ftype, v1, isnan, val_id, zer_c)         [6 words]
-            uint32_t s1[] = {6u << 16 | OpSelect, vtype, v1, isnan, val_id, zer_c};
-            // gth = OpFOrdGreaterThan(bcond, gth, v1, pos_c)         [5 words]
-            uint32_t gthi[] = {5u << 16 | OpFOrdGreaterThan, bcond, gth, v1, pos_c};
-            // v2 = OpSelect(ftype, v2, gth, pos_c, v1)               [6 words]
-            uint32_t s2[] = {6u << 16 | OpSelect, vtype, v2, gth, pos_c, v1};
-            // lth = OpFOrdLessThan(bcond, lth, v2, neg_c)            [5 words]
-            uint32_t lthi[] = {5u << 16 | OpFOrdLessThan, bcond, lth, v2, neg_c};
-            // v3 = OpSelect(ftype, v3, lth, neg_c, v2)               [6 words]
-            uint32_t s3[] = {6u << 16 | OpSelect, ftype, v3, lth, neg_c, v2};
-            if (!put_n(&o, isn, 5) || !put_n(&o, s1, 6) || !put_n(&o, gthi, 5) || !put_n(&o, s2, 6)
-                || !put_n(&o, lthi, 5) || !put_n(&o, s3, 6)) goto oom;
-            // Replace the value with v3
-            if (site_is_img[si]) {
-                // OpImageWrite: same words but texel (index 2) replaced with v3
-                uint32_t iw[16]; uint32_t iwlen = len > 16 ? 16 : len;
-                for (uint32_t k = 0; k < iwlen; k++) iw[k] = w[i + k];
-                iw[2] = v3;
-                if (!put_n(&o, iw, iwlen)) goto oom;
-            } else {
-                // OpStore(ptr, v3); preserve trailing memory operands if any
-                if (len > 3) {
-                    uint32_t st[16]; uint32_t stlen = len > 16 ? 16 : len;
-                    for (uint32_t k = 0; k < stlen; k++) st[k] = w[i + k];
-                    st[2] = v3;
-                    if (!put_n(&o, st, stlen)) goto oom;
-                } else {
-                    uint32_t st[] = {3u << 16 | OpStore, ptr_or_img_id, v3};
-                    if (!put_n(&o, st, 3)) goto oom;
-                }
-            }
+        if (si < ns && sites[si].off == i) {
+            const san_site_t *s = &sites[si];
+            uint32_t val_id = s->is_img ? w[i + 3] : w[i + 2];
+            uint32_t bcond = (s->ncomp == 1) ? bt : bv_type[s->ncomp];
+            uint32_t vtype = s->vtype;
+            uint32_t neg_c = (s->ncomp == 1) ? neg_id : vneg_id[s->ncomp];
+            uint32_t pos_c = (s->ncomp == 1) ? pos_id : vpos_id[s->ncomp];
+            uint32_t zer_c = (s->ncomp == 1) ? zer_id : vzer_id[s->ncomp];
+            uint32_t is_not_nan = cid++, v1 = cid++, gt_hi = cid++, v2 = cid++, lt_lo = cid++, v3 = cid++;
+            uint32_t insns[] = {
+                5u << 16 | OpFOrdEqual,       bcond, is_not_nan, val_id, val_id,
+                6u << 16 | OpSelect,          vtype, v1,         is_not_nan, val_id, zer_c,
+                5u << 16 | OpFOrdGreaterThan, bcond, gt_hi,      v1, pos_c,
+                6u << 16 | OpSelect,          vtype, v2,         gt_hi, pos_c, v1,
+                5u << 16 | OpFOrdLessThan,    bcond, lt_lo,      v2, neg_c,
+                6u << 16 | OpSelect,          vtype, v3,         lt_lo, neg_c, v2,
+            };
+            if (!put_n(&o, insns, sizeof insns / 4)) goto oom;
+            size_t pos = o.n;
+            if (!put_n(&o, w + i, len)) goto oom;
+            o.w[pos + (s->is_img ? 3u : 2u)] = v3;
             si++;
         } else if (!put_n(&o, w + i, len)) goto oom;
         i += len;
     }
-    free(sites); free(site_is_img); free(out_ncomp); free(out_builtin); free(ac_base);
-    free(type_ncomp); free(id_type); free(bv_type); free(existing_bv);
     o.w[3] = cid; *out_nw = o.n; *changed = 1;
-    return o.w;
+    res = o.w; o.w = NULL;
+    goto cleanup;
 oom:
-    free(sites); free(site_is_img); free(out_ncomp); free(out_builtin); free(ac_base);
-    free(type_ncomp); free(id_type); free(bv_type); free(existing_bv); free(o.w); snprintf(err, errn, "out of memory"); return NULL;
+    snprintf(err, errn, "out of memory");
+cleanup:
+    free(type_ncomp); free(ptr_pointee); free(out_var); free(var_pointee);
+    free(out_builtin); free(is_out_ptr); free(out_ptr_elem); free(id_type);
+    free(sites); free(o.w);
+    return res;
 }
