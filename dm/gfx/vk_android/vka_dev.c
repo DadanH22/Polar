@@ -1487,7 +1487,7 @@ static void floor_tail_adapt(uint64_t f) {
     int cur = atomic_load_explicit(&g_floor_need, memory_order_relaxed), next = cur;
     if (ng >= 20) {
         qsort(gpu, (size_t)ng, sizeof *gpu, cmp_dbl);
-        double gpu_p75 = gpu[ng * 3 / 4];
+        double gpu_p50 = gpu[ng / 2];
         double span_p90 = 0.0;
         if (ns >= 10) { qsort(sp, (size_t)ns, sizeof *sp, cmp_dbl); span_p90 = sp[ns * 9 / 10]; }
         double budget = vka_floor_budget_ms();
@@ -1496,7 +1496,7 @@ static void floor_tail_adapt(uint64_t f) {
         int th_guard = th >= 4 || (th >= 3 && (hr < 0.0f || hr >= 1.05f));
         double engage_thr = budget * (th_guard ? 0.85 : 0.75);
         double release_thr = budget * 0.55;
-        int want_on = gpu_p75 > engage_thr || (!th_guard && span_p90 > budget && gpu_p75 > span_p90 * 0.55);
+        int want_on = gpu_p50 > engage_thr || (!th_guard && span_p90 > budget && gpu_p50 > span_p90 * 0.55);
         if (want_on) {
             below_cnt = 0; th_below_cnt = 0;
             if (!cur) {
@@ -1508,12 +1508,12 @@ static void floor_tail_adapt(uint64_t f) {
                 }
             }
         } else if (cur) {
-            if (th_guard && gpu_p75 < budget * 0.85) {
+            if (th_guard && gpu_p50 < budget * 0.85) {
                 if (++th_below_cnt >= 30) { next = 0; th_below_cnt = 0; below_cnt = 0; released_f = f; }
             } else th_below_cnt = 0;
-            if (next && gpu_p75 < release_thr) {
+            if (next && gpu_p50 < release_thr) {
                 if (++below_cnt >= 60 && f >= hold_until) { next = 0; below_cnt = 0; released_f = f; }
-            } else if (gpu_p75 >= release_thr) below_cnt = 0;
+            } else if (gpu_p50 >= release_thr) below_cnt = 0;
         } else {
             below_cnt = 0; th_below_cnt = 0;
             if (released_f && f - released_f > 600) { backoff = 300; released_f = 0; }
@@ -1521,8 +1521,8 @@ static void floor_tail_adapt(uint64_t f) {
         if (next != cur) {
             atomic_store_explicit(&g_floor_need, next, memory_order_relaxed);
             if (VKA_ENV("DM_VK_GPU_FLOOR_LOG", 0))
-                VLOG("GPU clock floor (adaptive tail): %s at frame %llu (GPU p75 %.1f ms, span p90 %.1f ms, budget %.1f ms, thermal %d, headroom %.2f)",
-                     next ? "engaged" : "released", (unsigned long long)f, gpu_p75, span_p90, budget, th, (double)hr);
+                VLOG("GPU clock floor (adaptive tail): %s at frame %llu (GPU p50 %.1f ms, span p90 %.1f ms, budget %.1f ms, thermal %d, headroom %.2f)",
+                     next ? "engaged" : "released", (unsigned long long)f, gpu_p50, span_p90, budget, th, (double)hr);
         }
     }
     if (!next && atomic_load_explicit(&g_tail_n, memory_order_relaxed) == 0 && atomic_load_explicit(&g_floor_cur, memory_order_relaxed) > 0)

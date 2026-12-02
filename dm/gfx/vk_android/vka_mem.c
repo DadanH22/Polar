@@ -911,6 +911,7 @@ uint64_t vka_canon(uint64_t addr) {
     pthread_rwlock_unlock(&g_rw);
     return r;
 }
+int vka_has_vmaps(void) { return atomic_load_explicit(&g_nvm_a, memory_order_relaxed) != 0; }
 
 // Diagnostics (DM_VK_NANSCAN): the segment holding addr and its neighbours (plus virtual-pool mappings when present)
 void vka_mem_describe(uint64_t addr, char *out, size_t n) {

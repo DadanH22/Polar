@@ -240,6 +240,7 @@ uint32_t vka_tex_sreg_gen(void) {
     return atomic_load_explicit(&g_sreg_gen, memory_order_acquire);
 }
 static _Atomic uint8_t *g_tisbuf;                   // per texture ID: registered as a buffer texture (vka_tex_id_is_buffer)
+static _Atomic int g_tisbuf_any;                    // 1 once any buffer texture is registered (vka_tbuf_has_any)
 static smap_ent *map_get(uint64_t s) { return vksm_get(&g_smap, s); }
 static void map_put(uint64_t s, vka_img *im) { vksm_put(&g_smap, s, im); }   // (no memory for a new key: the texture has no entry, so its next lookup makes its image again; the old image goes when its refs do)
 static void map_del(uint64_t s) { if (vksm_del(&g_smap, s)) atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release); }   // a tombstone (never a valid serial)
@@ -3309,9 +3310,14 @@ static void treg(int id, const tex_t *t, const view_t *v, int img) {
     if (g_tver) atomic_fetch_add_explicit(&g_tver[id], 1, memory_order_release);
     atomic_fetch_add_explicit(&g_treg_gen, 1, memory_order_release);
     if (id + 1 > g_tisbuf_cap) { int n = g_tisbuf_cap ? g_tisbuf_cap : 256; while (n <= id) n *= 2; if (n > (int)TREG_ID_LIMIT) n = (int)TREG_ID_LIMIT; g_tisbuf = realloc(g_tisbuf, (size_t)n); memset(g_tisbuf + g_tisbuf_cap, 0, (size_t)(n - g_tisbuf_cap)); g_tisbuf_cap = n; }
-    if (g_tisbuf) atomic_store_explicit(&g_tisbuf[id], (v && v->set_target ? v->target : t->d.target) == NVN_TEXTURE_TARGET_BUFFER, memory_order_release);
+    if (g_tisbuf) {
+        int isb = (v && v->set_target ? v->target : t->d.target) == NVN_TEXTURE_TARGET_BUFFER;
+        atomic_store_explicit(&g_tisbuf[id], (uint8_t)isb, memory_order_release);
+        if (isb && !atomic_load_explicit(&g_tisbuf_any, memory_order_relaxed)) atomic_store_explicit(&g_tisbuf_any, 1, memory_order_relaxed);
+    }
     pthread_mutex_unlock(&g_tmu);
 }
+int vka_tbuf_has_any(void) { return atomic_load_explicit(&g_tisbuf_any, memory_order_relaxed) != 0; }
 int vka_tex_id_is_buffer(int id) {   // (no lock: the draw path asks it for every texture binding)
     return tisbuf_get(id);
 }
@@ -3636,7 +3642,7 @@ static inline void tex_rec_stamp(vka_img *im) {
 }
 static inline vmemo *vm_slot(int id, uint8_t dim) { return &g_vm[((unsigned)id * 7u + dim) & 2047]; }
 static inline int vm_hit(const vmemo *m, int id, uint8_t dim) {
-    return m->id == id && m->dim == dim && m->ver == tver_get(id) && m->gen == atomic_load_explicit(&g_tgen, memory_order_acquire) && !in_fb(m->im);
+    return m->id == id && m->dim == dim && m->ver == tver_get(id) && m->gen == atomic_load_explicit(&g_tgen, memory_order_acquire) && (!g_nfb || !in_fb(m->im));
 }
 int vka_tex_id_in_pass_rec(int id, uint8_t dim) {
     if (!g_nfb || id <= 0) return 0;

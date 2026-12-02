@@ -614,6 +614,7 @@ typedef struct {
     int indep;
     uint32_t ndesc;
     uint32_t fs_ndesc;
+    uint32_t pc;
 } vka_layout;
 int vka_layout_of(vka_shader *const sh[VKA_NSTAGE], int compute, vka_layout *out);   // the set-0/set-1 layout of these stages' records with the pools
 int vka_layout_mono_of(vka_shader *const sh[VKA_NSTAGE], vka_layout *out);          // compact 1-set layout for monolithic graphics pipelines
@@ -627,6 +628,8 @@ VkPipeline vka_cs_pipeline(vka_shader *cs, const vka_layout *lay);
 VkPipeline vka_cs_pipeline_frame(vka_shader *cs, const vka_layout *lay);   // a dispatch's: VK_NULL_HANDLE while the asynchronous threads make it (DM_VK_CS_ASYNC), the dispatch then skipped
 VkPipeline vka_cs_pipeline_img(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask);   // with vka_shader_img_module's module; VK_NULL_HANDLE = none (then the base one)
 VkPipeline vka_cs_pipeline_vp(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask, uint64_t *vp_ssbo);   // compute pipeline with integer image retype and/or BDA virtual-pool SSBO page table
+int vka_has_vmaps(void);   // vka_mem.c: 1 when any virtual-pool mapping is active (fast skip for ssbo_vp_masks)
+int vka_tbuf_has_any(void);   // vka_tex.c: 1 when any buffer texture has been registered (fast skip in make_images)
 void vka_pso_save(int force);         // the VkPipelineCache and the prewarm list to the app's files (DM_TEMP): due DM_VK_PCACHE_SAVE_S after the last save, on the saver thread; force 1 = now, on the caller's; 2 = after a slow pipeline (due DM_VK_PCACHE_SAVE_SLOW_S)
 void vka_pso_prepare(void);
 void vka_pso_pause(int on);
