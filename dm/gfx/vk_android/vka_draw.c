@@ -29,7 +29,47 @@ static int g_prof_all, g_prof_every;   // DM_VK_PROF: every draw timed; the pace
 static int g_vin_skip = 1;             // DM_VK_VIN_SKIP (vin_build_kept)
 static int g_inst_on;   // DM_VK_INSTANCE (the instanced runs below)
 static int g_push_dedup = 1, g_push_delta = 1, g_tex_retype = 1, g_fout_retype = 1, g_shader_stats;
-static int g_ub_defer = 1, g_bc_rt = 1, g_rp_area = 1, g_lrz_touch, g_bar_keep = 1, g_xp_scissor, g_img_retype = 1, g_class_log, g_walk_memo = 1, g_write_memo = 1, g_ubo_split = 1, g_rd_gw = 1;
+static int g_ub_defer = 1, g_bc_rt = 1, g_rp_area = 1, g_lrz_touch, g_bar_keep = 1, g_xp_scissor, g_img_retype = 1, g_class_log, g_walk_memo = 1, g_write_memo = 1, g_ubo_split = 1, g_discard_ops = 1, g_ds_store_none = 1, g_rd_gw = 1;
+enum { NDISC = 32 };
+static struct { uint64_t serial; uint8_t mask; } g_disc[NDISC];   // bit 0: colour/depth discarded, bit 1: stencil discarded
+static vka_pass_hints g_pass_hints;
+static uint64_t g_tbdr_load_dc, g_tbdr_store_dc, g_tbdr_ds_none;
+#define VKA_STORE_OP_NONE ((VkAttachmentStoreOp)1000301000)
+static void disc_set(uint64_t serial, uint8_t mask) {
+    if (!serial || !mask) return;
+    int empty = -1;
+    for (int i = 0; i < NDISC; i++) {
+        if (g_disc[i].serial == serial) { g_disc[i].mask |= mask; return; }
+        if (!g_disc[i].serial && empty < 0) empty = i;
+    }
+    int slot = empty >= 0 ? empty : (int)(serial % NDISC);
+    g_disc[slot].serial = serial; g_disc[slot].mask = mask;
+}
+static int disc_take(uint64_t serial, uint8_t bit) {
+    if (!serial) return 0;
+    for (int i = 0; i < NDISC; i++) if (g_disc[i].serial == serial) {
+        if (!(g_disc[i].mask & bit)) return 0;
+        g_disc[i].mask &= (uint8_t)~bit;
+        if (!g_disc[i].mask) g_disc[i].serial = 0;
+        return 1;
+    }
+    return 0;
+}
+void vka_rp_discard_clear(uint64_t serial) {
+    if (!serial) return;
+    for (int i = 0; i < NDISC; i++) if (g_disc[i].serial == serial) { g_disc[i].serial = 0; g_disc[i].mask = 0; return; }
+}
+void vka_rp_discard_clear_all(void) { memset(g_disc, 0, sizeof g_disc); }
+void vka_rp_discard_color(const tex_t *t) { if (g_discard_ops && t && t->serial) disc_set(t->serial, 1); }
+void vka_rp_discard_ds(const tex_t *t) { if (g_discard_ops && t && t->serial) disc_set(t->serial, 3); }
+void vka_rp_set_hints(const vka_pass_hints *h) { if (h) g_pass_hints = *h; else memset(&g_pass_hints, 0, sizeof g_pass_hints); }
+void vka_rp_tbdr_stats(char *b, size_t n, double frames) {
+    static uint64_t l0, s0, d0;
+    uint64_t dl = g_tbdr_load_dc - l0, ds = g_tbdr_store_dc - s0, dn = g_tbdr_ds_none - d0;
+    l0 = g_tbdr_load_dc; s0 = g_tbdr_store_dc; d0 = g_tbdr_ds_none;
+    if (frames <= 0 || !(dl + ds + dn)) { if (n) b[0] = 0; return; }
+    snprintf(b, n, "TBDR load/store opts per frame: load_dont_care %.1f, store_dont_care %.1f, ds_store_none %.1f", dl / frames, ds / frames, dn / frames);
+}
 static int g_sb_peek_on = -1, g_ub_peek_on = -1, g_tex_peek_on = -1;
 static uint64_t g_ub_gen, g_sub_id;
 void vka_draw_ub_bump(void) { g_ub_gen++; }
@@ -487,9 +527,13 @@ void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
     g_xp_scissor = VKA_ENV("DM_VK_XP_SCISSOR", 0);
     g_img_retype = VKA_ENV("DM_VK_IMG_RETYPE", 1);
     g_class_log = VKA_ENV("DM_VK_CLASS_LOG", 0);
+    memset(g_disc, 0, sizeof g_disc);
+    memset(&g_pass_hints, 0, sizeof g_pass_hints);
     g_walk_memo = VKA_ENV("DM_VK_WALK_MEMO", 1);
     g_write_memo = VKA_ENV("DM_VK_WRITE_MEMO", 1);
     g_ubo_split = VKA_ENV("DM_VK_UBO_SPLIT", 1);
+    g_discard_ops = VKA_ENV("DM_VK_DISCARD_OPS", 1);
+    g_ds_store_none = VKA_ENV("DM_VK_DS_STORE_NONE", 1);
     g_rd_gw = VKA_ENV("DM_VK_RD_GW", 1);
     { int e = VKA_ENV("DM_VK_DRAW", -1); g_draws_env = e > 0 ? 1 : e; }
     vka_texu_elem = VKA_ENV("DM_VK_TEXU_ELEM", 1);   // see vka_bind.h (live, A/B)
@@ -789,6 +833,7 @@ void vka_rp_note_ts(void) { if (R.on && R.df) g_zs.nts++; if (g_zlog_pass && zlo
 static uint64_t g_bar_in, g_bar_kept, g_bar_late;
 int vka_rp_on(void) { return R.on; }
 void vka_rp_end(void) {
+    memset(&g_pass_hints, 0, sizeof g_pass_hints);
     if (PC.n) pc_flush();
     if (!R.on) return;
     if (g_zlog_pass && zlog_room()) VLOG("zlog pass %llu end", (unsigned long long)vka_n_rp);
@@ -1063,6 +1108,55 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         else vka_clear_outside(c);
     }
     if (sp) sp = &sa;
+    {   // TBDR load/store optimizations (dynamic rendering, full render area, single-sample, non-aliased attachments only)
+        vka_pass_hints ph = g_pass_hints;
+        memset(&g_pass_hints, 0, sizeof g_pass_hints);
+        int classic = vka_classic_rp();
+        int late_d = 0, late_s = 0;
+        for (int k = 0; k < nlate; k++) {
+            if (late[k]->asp & VK_IMAGE_ASPECT_DEPTH_BIT) late_d = 1;
+            if (late[k]->asp & VK_IMAGE_ASPECT_STENCIL_BIT) late_s = 1;
+        }
+        if (!classic && !R.area_cut) {
+            for (int i = 0; i < n; i++) {
+                if (!ca[i].imageView || !s_im[i] || s_im[i]->samples != 1 || s_im[i]->bc_alias || s_im[i]->bc_has_alias) continue;
+                if (R.cext[i].width != R.area.extent.width || R.cext[i].height != R.area.extent.height || R.cnl[i] != R.layers) continue;
+                if (g_discard_ops && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && has_rt && rt->color[i] && disc_take(rt->color[i]->serial, 1)) {
+                    ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; g_tbdr_load_dc++;
+                }
+                if (g_discard_ops && (ph.store_dc_color >> i & 1u)) {
+                    ca[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; g_tbdr_store_dc++;
+                }
+            }
+            if ((dp || sp) && s_im[8] && s_im[8]->samples == 1 && R.dext.width == R.area.extent.width && R.dext.height == R.area.extent.height && R.dnl == R.layers) {
+                if (dp) {
+                    if (g_discard_ops && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !late_d && has_rt && rt->depth && disc_take(rt->depth->serial, 1)) {
+                        da.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; g_tbdr_load_dc++;
+                    }
+                    if (g_discard_ops && (ph.store_dc_ds & 1u)) {
+                        da.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; g_tbdr_store_dc++;
+                    } else if (V.has_store_op_none && g_ds_store_none && ph.ds_ro_ok && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !late_d && !ph.d_wrote) {
+                        da.storeOp = VKA_STORE_OP_NONE; g_tbdr_ds_none++;
+                    }
+                }
+                if (sp) {
+                    if (g_discard_ops && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !late_s && has_rt && rt->depth && disc_take(rt->depth->serial, 2)) {
+                        sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; g_tbdr_load_dc++;
+                    }
+                    if (g_discard_ops && (ph.store_dc_ds & 2u)) {
+                        sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; g_tbdr_store_dc++;
+                    } else if (V.has_store_op_none && g_ds_store_none && ph.ds_ro_ok && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !late_s && !ph.s_wrote) {
+                        sa.storeOp = VKA_STORE_OP_NONE; g_tbdr_ds_none++;
+                    }
+                }
+            }
+        }
+        // Clear any remaining discard flags on bound targets so later passes never see stale discards
+        if (has_rt) {
+            for (int i = 0; i < n; i++) if (rt->color[i]) vka_rp_discard_clear(rt->color[i]->serial);
+            if (rt->depth) vka_rp_discard_clear(rt->depth->serial);
+        }
+    }
     if ((dp || sp) && g_lrz_touch) vka_lrz_touch(g_cb, s_im[8], dp && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);   // Adreno LRZ (vka_tex.c), outside the pass
     #undef INAREA
     #undef WHOLE

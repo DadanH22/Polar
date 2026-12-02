@@ -230,6 +230,10 @@ static int init_once(void) {
                       : has_ext(de, nde, VK_NV_FRAMEBUFFER_MIXED_SAMPLES_EXTENSION_NAME) ? VK_NV_FRAMEBUFFER_MIXED_SAMPLES_EXTENSION_NAME : NULL)
                      : NULL;
     if (x_ms) { dext[ndext++] = x_ms; V.mixed_samples = 1; }
+    // VK_KHR_load_store_op_none (preferred) or VK_EXT_load_store_op_none: enables STORE_OP_NONE for read-only depth/stencil passes on TBDR GPUs
+    const char *x_lsn = has_ext(de, nde, "VK_KHR_load_store_op_none") ? "VK_KHR_load_store_op_none"
+                      : has_ext(de, nde, "VK_EXT_load_store_op_none") ? "VK_EXT_load_store_op_none" : NULL;
+    if (x_lsn) { dext[ndext++] = x_lsn; V.has_store_op_none = 1; }
     free(de);
 
     // Every feature the device has, but robustness and capture-replay (they cost and nothing needs them); the shader side takes what it needs from the same device
@@ -299,6 +303,7 @@ static int init_once(void) {
 #undef D
     if (V.fb_loop && !vk.vkCmdSetAttachmentFeedbackLoopEnableEXT) V.fb_loop = 0;
     VLOG("attachment feedback loops: %s", V.fb_loop ? "on (VK_EXT_attachment_feedback_loop_dynamic_state)" : "off (DM_VK_FB_LOOP=0 off)");
+    VLOG("load/store op none: %s", x_lsn ? x_lsn : "not on this device");
     fp_wrap_compiles();
     {
         uint32_t m = 0;

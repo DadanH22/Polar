@@ -109,6 +109,7 @@ typedef struct {
     int placed, placed_range, unmap_reserve, fd_alias, bda, uab, display_timing, has_android_surface;
     int mem_budget;                                 // VK_EXT_memory_budget: the texture cache's limit reads the image heap's budget and usage (vka_tex.c, vka_texlimit.h)
     int cal_ts;                                     // VK_KHR / EXT_calibrated_timestamps: GPU timestamps can be put on the host clock (vka_exec.c DM_VK_TSCAL)
+    int has_store_op_none;                          // VK_KHR_load_store_op_none or VK_EXT_load_store_op_none: VK_ATTACHMENT_STORE_OP_NONE for read-only depth/stencil
     void *perf_hint;                                // vkQueueSetPerfHintQCOM (VK_QCOM_queue_perf_hint), NULL without it: vka_gpu_floor
     // The draw path's device facts: push descriptors (and how many a set may hold), vertex input dynamic state, robustness2's null descriptors, 8-bit indices,
     // instance-rate divisors, logic operations, dual-source blending, geometry and tessellation stages, depth clamp, fill mode lines, wide lines
@@ -683,6 +684,19 @@ int vka_rp_color_count(void);                // number of colour attachments in 
 int vka_pass_throttle_skip(uint64_t serial); // DM_VK_PASS_THROTTLE=<hex>:<N>: 1 = skip draw/clear for this target this frame
 void vka_rp_zstats(char *b, size_t n);   // DM_VK_PARTLOG: the depth state of the part's draws into depth targets, then reset (vka_draw.c)
 void vka_rp_note_ts(void);                 // a timestamp recorded (inside the open pass or not: counted when one is open)
+typedef struct {
+    uint8_t store_dc_color;   // bit i: colour target i discarded before next read -> STORE_OP_DONT_CARE
+    uint8_t store_dc_ds;      // bit 0: depth, bit 1: stencil -> STORE_OP_DONT_CARE
+    uint8_t ds_ro_ok;         // 1 when bounded pass look-ahead saw the full pass cleanly without mid-pass split/unknown ops
+    uint8_t d_wrote;          // 1 if any draw/clear in the pass writes depth
+    uint8_t s_wrote;          // 1 if any draw/clear in the pass writes stencil
+} vka_pass_hints;
+void vka_rp_set_hints(const vka_pass_hints *h);
+void vka_rp_discard_color(const tex_t *t);
+void vka_rp_discard_ds(const tex_t *t);
+void vka_rp_discard_clear(uint64_t serial);
+void vka_rp_discard_clear_all(void);
+void vka_rp_tbdr_stats(char *b, size_t n, double frames);
 int vka_rp_game_barrier(uint32_t bits);                // a game barrier (OP_BARRIER): 1 = taken inside the open pass (DM_VK_BAR_KEEP), 0 = the caller ends the pass and records a full barrier
 void vka_rp_bar_stats(char *b, size_t n, double frames);
 void vka_rp_prep_clear(const p_set_rt *rt, int has_rt); // before a clear of these targets: a pass or pending clears of other targets end

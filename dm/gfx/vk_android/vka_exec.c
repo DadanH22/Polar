@@ -135,6 +135,7 @@ void mtl_set_frame(uint64_t f) {
           vka_enc_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
           vka_floor_stats(pb, sizeof pb); if (pb[0]) VLOG("%s", pb);
           vka_rp_bar_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
+          vka_rp_tbdr_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
           vka_gbar_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
           oq_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
           { void vka_drv_memo_stats(char *b, size_t n); vka_drv_memo_stats(pb, sizeof pb); if (pb[0]) VLOG("%s", pb); }
@@ -714,7 +715,7 @@ void vka_rp_sub_begin(void) {
     // about 3 ms a frame, below the clock governor's step-up. Breath of the Wild's field on the AYN Thor (Turnip): 47.2 -> 52.5 fps, idle 3.4 -> 1.9 ms,
     // GPU clock 615 -> 680 MHz; 64 draws was worse (39 fps), 100 and 250 a little worse than 150 (Peanuts Native 213133f, 2026-11-21)
     g_chunk_draws = VKA_ENV("DM_VK_CHUNK", 150);   // live: from the next submission
-    g_chunk_pass = VKA_ENV("DM_VK_CHUNK_PASS", 300);   // live: from the next submission (300 reduces mid-pass tiler GMEM store+load splits)
+    g_chunk_pass = VKA_ENV("DM_VK_CHUNK_PASS", 600);   // live: from the next submission (600 reduces Adreno TBDR mid-pass GMEM store+load roundtrips)
     g_partlog = VKA_ENV("DM_VK_PARTLOG", 0);
     g_nx = 0; g_chunk_d0 = g_stat_draws;
     g_t_begin += now_ns() - tb0;
@@ -805,7 +806,8 @@ static inline void chunk_check(void) {
     int cp = g_chunk_pass;
     if (cp > 0 && in >= (uint64_t)cp && vka_rp_open_for(&S.rt, S.has_rt)) {
         uint32_t w = 0, h = 0; int dep = vka_rp_depth(&w, &h);
-        if ((uint64_t)w * h >= (16ull << 20) || vka_rp_color_count() >= 3) return;   // a 6400x6400 ink map or a 3+ MRT G-buffer costs too much GMEM bandwidth to split mid-pass
+        int nc = vka_rp_color_count();
+        if ((uint64_t)w * h >= (16ull << 20) || nc >= 3 || (nc >= 2 && in < 900)) return;   // heavy targets / MRT passes cost too much TBDR GMEM bandwidth to split mid-pass
         if (g_partlog) VLOG("part split inside a pass of %ux%u%s", w, h, dep ? " with depth" : "");
         vka_rp_end(); chunk();
     }
@@ -1749,6 +1751,102 @@ static int mdi_rest(uint32_t op, const void *a, uint32_t size) {   // (a multi-d
     if (op == OP_DRAW_IDX) { if (size - 8 < sizeof(p_draw_idx)) return 0; const p_draw_idx *d = a; return d->mdi_cnt && d->mdi_i > 0 && d->mdi_n && d->mdi_stride; }
     return 0;
 }
+// Bounded pass look-ahead for TBDR store-op optimizations (STORE_OP_DONT_CARE from trailing discards,
+// and VK_ATTACHMENT_STORE_OP_NONE for read-only depth/stencil passes). Strictly conservative: any
+// packet boundary, mid-pass chunk split, unknown op, or write ambiguity falls back to STORE.
+static void tbdr_pass_scan(const uint8_t *p) {
+    vka_pass_hints out = {0};
+    if (!S.has_rt || g_nxret > 0 || (!VKA_ENV("DM_VK_DISCARD_OPS", 1) && !(V.has_store_op_none && VKA_ENV("DM_VK_DS_STORE_NONE", 1)))) {
+        vka_rp_set_hints(&out);
+        return;
+    }
+    ds_st ds = S.d.ds;
+    uint32_t st_wm0 = S.d.st_wmask[0], st_wm1 = S.d.st_wmask[1];
+    uint8_t rast_disc = S.d.rast_discard;
+    uint64_t draws_in = g_stat_draws - g_chunk_d0;
+    int pass_ended = 0, post_ops = 0, clean_end = 0;
+    int d_wrote = 0, s_wrote = 0;
+    for (int guard = 0; guard < 4096; guard++) {
+        op_hdr h; memcpy(&h, p, sizeof h);
+        const void *a = p + 8;
+        if (h.op == OP_END || h.op == OP_CALL) break;   // packet boundary or nested command buffer: conservative abort
+        if (h.op == OP_JUMP) { memcpy(&p, a, 8); continue; }
+        if (h.size < 8) break;
+        if (!pass_ended) {
+            switch (h.op) {
+            case OP_DRAW: case OP_DRAW_IDX:
+                draws_in++;
+                if (g_chunk_pass > 0 && draws_in >= (uint64_t)g_chunk_pass) { guard = 4096; break; }   // mid-pass chunk split may end pass early
+                if (!rast_disc) {
+                    if (ds.dt && ds.dw) d_wrote = 1;
+                    if (ds.st && (st_wm0 || st_wm1)) s_wrote = 1;
+                }
+                break;
+            case OP_BIND_STATE: {
+                const p_bind_state *bs = a;
+                if (bs->kind == 5) memcpy(&ds, bs->bytes, sizeof ds);
+                break;
+            }
+            case OP_STENCIL: {
+                const p_stencil *st = a;
+                if (st->which == 1) {
+                    if (st->face & 1) st_wm0 = (uint32_t)st->mask;
+                    if (st->face & 2) st_wm1 = (uint32_t)st->mask;
+                }
+                break;
+            }
+            case OP_RAST_DISCARD: rast_disc = ((const p_rast_discard *)a)->on != 0; break;
+            case OP_CLEAR_DS: d_wrote = 1; s_wrote = 1; break;
+            case OP_CLEAR_COLOR: case OP_SCISSOR: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM:
+            case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1: case OP_BIND_UBO:
+            case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP:
+            case OP_BIND_IMG: case OP_POLY_OFFSET: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_BLEND_COLOR:
+            case OP_DEPTH_CLAMP: case OP_TF_BIND: case OP_TF_STATE: case OP_VP_SWIZZLE: case OP_PRIM_RESTART:
+            case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_COPY_STRIDE: case OP_REPORT_COUNTER: case OP_RESET_COUNTER:
+            case OP_FENCE_SYNC: case OP_SIGNAL_EVENT: case OP_BEGIN:
+                break;
+            case OP_DISCARD_COLOR: {
+                const p_discard_color *dc = a;
+                if (dc->index >= 0 && dc->index < S.rt.n && dc->index < 8) out.store_dc_color |= (uint8_t)(1u << dc->index);
+                pass_ended = 1; clean_end = 1;
+                break;
+            }
+            case OP_DISCARD_DS:
+                out.store_dc_ds = 3;
+                pass_ended = 1; clean_end = 1;
+                break;
+            case OP_SET_RT:
+                // Any OP_SET_RT (even same targets -> R.rt_cont feedback-loop split) stops look-ahead conservatively
+                pass_ended = 1; clean_end = 1; guard = 4096;
+                break;
+            case OP_DISPATCH: case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T:
+            case OP_CLEAR_TEX: case OP_CLEAR_BUF: case OP_DLSS: case OP_WAIT_EVENT: case OP_WAIT_SYNC:
+                pass_ended = 1; clean_end = 1; guard = 4096;   // pass ends cleanly here, but next op may read attachments
+                break;
+            default:
+                guard = 4096;   // OP_BARRIER, OP_UPDATE_UB, OP_RENDER_COND, unknown -> conservative abort
+                break;
+            }
+        } else {
+            if (++post_ops > 16) break;
+            if (h.op == OP_DISCARD_COLOR) {
+                const p_discard_color *dc = a;
+                if (dc->index >= 0 && dc->index < S.rt.n && dc->index < 8) out.store_dc_color |= (uint8_t)(1u << dc->index);
+            } else if (h.op == OP_DISCARD_DS) {
+                out.store_dc_ds = 3;
+            } else {
+                break;
+            }
+        }
+        p += h.size;
+    }
+    if (clean_end) {
+        out.ds_ro_ok = 1;
+        out.d_wrote = (uint8_t)d_wrote;
+        out.s_wrote = (uint8_t)s_wrote;
+    }
+    vka_rp_set_hints(&out);
+}
 static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk holds where it goes on)
     for (;;) {
         op_hdr h; memcpy(&h, p, sizeof h);
@@ -1816,21 +1914,23 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_SET_RT: S.rt = *(const p_set_rt *)a; S.has_rt = 1; break;
         case OP_SCISSOR: S.sc = *(const p_scissor *)a; S.has_sc = 1; break;
         case OP_COPY_STRIDE: { const p_copy_stride *cs = a; if (cs->image) S.copy_img_stride = cs->stride; else S.copy_stride = cs->stride; break; }
-        case OP_CLEAR_COLOR: if (!S.rc_skip && g_cb) clear_color(a); break;
-        case OP_CLEAR_DS: if (!S.rc_skip && g_cb) clear_ds(a); break;
-        case OP_CLEAR_TEX: if (!S.rc_skip && g_cb) clear_tex(a); break;
-        case OP_COPY_B2T: if (g_cb) copy_bt(a, 1); break;
+        case OP_CLEAR_COLOR: if (!S.rc_skip && g_cb) { const p_clear_color *cc = a; if (S.has_rt && cc->index >= 0 && cc->index < S.rt.n && cc->index < 8 && S.rt.color[cc->index]) vka_rp_discard_clear(S.rt.color[cc->index]->serial); clear_color(a); } break;
+        case OP_CLEAR_DS: if (!S.rc_skip && g_cb) { if (S.has_rt && S.rt.depth) vka_rp_discard_clear(S.rt.depth->serial); clear_ds(a); } break;
+        case OP_CLEAR_TEX: if (!S.rc_skip && g_cb) { const p_clear_tex *ct = a; if (ct->tex) vka_rp_discard_clear(ct->tex->serial); clear_tex(a); } break;
+        case OP_COPY_B2T: if (g_cb) { const p_copy_b2t *cb = a; if (cb->tex) vka_rp_discard_clear(cb->tex->serial); copy_bt(a, 1); } break;
         case OP_COPY_T2B: mdx_write(); vka_draw_ub_bump(); if (g_cb) { vka_rw_pre(g_cb); copy_bt(a, 0); vka_rw_point(g_cb, 't', 0, 0, 0); } break;
-        case OP_COPY_T2T: if (g_cb) copy_t2t(a); break;
-        case OP_DLSS: if (!S.rc_skip && g_cb) dlss_eval(a); break;
+        case OP_COPY_T2T: if (g_cb) { const p_copy_t2t *ct = a; if (ct->dst) vka_rp_discard_clear(ct->dst->serial); copy_t2t(a); } break;
+        case OP_DLSS: vka_rp_discard_clear_all(); if (!S.rc_skip && g_cb) dlss_eval(a); break;
+        case OP_DISCARD_COLOR: if (!S.rc_skip && g_cb && S.has_rt) { const p_discard_color *dc = a; if (dc->index >= 0 && dc->index < S.rt.n && dc->index < 8 && S.rt.color[dc->index]) vka_rp_discard_color(S.rt.color[dc->index]); } break;
+        case OP_DISCARD_DS: if (!S.rc_skip && g_cb && S.has_rt && S.rt.depth) vka_rp_discard_ds(S.rt.depth); break;
         case OP_BARRIER: if (g_cb && !bar_kept) { int32_t bits; memcpy(&bits, a, 4); if (!vka_gbar_game(g_cb, (uint32_t)bits)) vka_barrier(g_cb); } break;   // (vka_gbar.c: between dispatches, a compute-to-compute barrier at the next one)
         case OP_DRAW: if (S.rc_skip) vka_rtlog_skip(&S.rt, S.has_rt, &S.d, "skipped by a render condition");
-                      if (!S.rc_skip && g_cb) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); g_stat_draws++; mdx_before_draw(p, d); memu_before_draw(p, d); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
+                      if (!S.rc_skip && g_cb) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); g_stat_draws++; mdx_before_draw(p, d); memu_before_draw(p, d); if (!vka_rp_is_open()) tbdr_pass_scan(p); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
                           vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, d, NULL); oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
         case OP_DRAW_IDX: if (S.rc_skip) vka_rtlog_skip(&S.rt, S.has_rt, &S.d, "skipped by a render condition");
-                          if (!S.rc_skip && g_cb) { p_draw_idx t; g_stat_draws++; mdx_before_draw(p, NULL); memu_before_draw(p, NULL); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
+                          if (!S.rc_skip && g_cb) { p_draw_idx t; g_stat_draws++; mdx_before_draw(p, NULL); memu_before_draw(p, NULL); if (!vka_rp_is_open()) tbdr_pass_scan(p); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
                           vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, NULL, draw_idx_rec(a, h.size, &t)); oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
-        case OP_DISPATCH: mdx_write(); if (!S.rc_skip && g_cb) vka_dispatch(&S.d, a); break;
+        case OP_DISPATCH: mdx_write(); vka_rp_discard_clear_all(); if (!S.rc_skip && g_cb) vka_dispatch(&S.d, a); break;
         case OP_DRAW_TEX: not_yet(h.op); if (!S.rc_skip && g_oq_count) { g_oq_lost++; g_oqs_skip++; } break;
         default: break;   // state: taken by vka_state_op above
         }
