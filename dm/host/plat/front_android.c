@@ -38,5 +38,23 @@ __attribute__((visibility("default"))) int nxhost_main(int argc, char **argv) {
     dm_game_profile_select(getenv("DM_GAME"));
 #endif
     if (!mallopt(M_BIONIC_SET_HEAP_TAGGING_LEVEL, M_HEAP_TAGGING_LEVEL_NONE)) LOG("[RED] heap pointer tagging could not be turned off: guest code sees tagged pointers");
+#if defined(__ANDROID__) && !defined(M_DECAY_TIME)
+#define M_DECAY_TIME (-100)
+#endif
+#ifdef M_DECAY_TIME
+    {
+        const char *de = getenv("DM_SCUDO_DECAY");
+        int decay_on = 0;
+        if (de && *de) {
+            decay_on = atoi(de) != 0;
+        } else {
+            uint64_t mtot_kb = 0;
+            FILE *f = fopen("/proc/meminfo", "re");
+            if (f) { char ln[128]; while (fgets(ln, sizeof ln, f)) if (!strncmp(ln, "MemTotal:", 9)) { mtot_kb = strtoull(ln + 9, NULL, 10); break; } fclose(f); }
+            decay_on = mtot_kb > 0 && mtot_kb <= 8704ull * 1024ull;
+        }
+        if (decay_on && mallopt(M_DECAY_TIME, 1)) LOG("Scudo heap decay time set to 1 (DM_SCUDO_DECAY=0 off)");
+    }
+#endif
     return main(argc, argv);
 }

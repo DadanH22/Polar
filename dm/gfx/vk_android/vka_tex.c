@@ -1622,6 +1622,7 @@ void vka_tex_soft_stats(char *b, size_t n) { pthread_mutex_lock(&g_tmu); soft_li
 // 3.9 GB on a 12 GB device) this says which lever helps - smaller texture assets (soft textures, compressed or resized), render targets (resolution), or images kept by a rule
 static int g_psi_shrink;    // the pressure policy is pressed past its shrink mark at the last update: GPU-written images may go too (vktl_evictable)
 static int g_img_pinned;    // DM_VK_IMG_LIMIT_MB is set: the pinned limit replaces the policy's rule, its working set and its guard (vktl_ws_active)
+static uint64_t g_img_mem_total;   // cached MemTotal for <= 8.5 GiB defaults (DM_VK_PRUNE_MS)
 // The texture cache's switches (vka_texlimit.h): DM_VK_IMG_RESERVE_MB picks the RAM reserve's rule, DM_VK_IMG_PSI the pressure policy, and the three marks its thresholds
 static vktl_cfg img_cfg(void) {
     vktl_cfg c = vktl_cfg_default();
@@ -1892,6 +1893,7 @@ static void img_limit_update(uint64_t cur_frame) {   // caller holds g_tmu
         int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
         if (fd >= 0) { char buf[2048]; ssize_t n = read(fd, buf, sizeof buf - 1); close(fd);
                        if (n > 0) { buf[n] = 0; in.mem_total = meminfo_kb(buf, "MemTotal:") << 10; in.mem_avail = meminfo_kb(buf, "MemAvailable:") << 10; } }
+        if (in.mem_total) g_img_mem_total = in.mem_total;
         // Memory pressure (vktl_pressure_limit): /proc/pressure/memory, read before the limit so the reserve rule and the pressure term decide on the same state
         if (cfg.psi) psi_read(&in.psi_some10, NULL);
         uint32_t heap = V.local_type < V.memp.memoryTypeCount ? V.memp.memoryTypes[V.local_type].heapIndex : 0;
@@ -1913,11 +1915,12 @@ static void img_limit_update(uint64_t cur_frame) {   // caller holds g_tmu
     lim = vklr_ceiling(lim, ceil_mb << 20);
     // The state vktl_pressure_limit gives RAM back in, and so the one vktl_evictable may take a GPU-written image in: the policy's own shrink mark, not a literal. With the
     // pressure term off there is no such state, so the gate stays shut, as the build before this rule had it
-    g_psi_shrink = env <= 0 && cfg.psi == 1 && pressed && in.psi_some10 >= cfg.shrink;
+    double shrink_mark = vktl_psi_shrink(&cfg, in.mem_total);
+    g_psi_shrink = env <= 0 && cfg.psi == 1 && pressed && in.psi_some10 >= shrink_mark;
     if (pressed != was) {
         static _Atomic int np;
         if (atomic_fetch_add(&np, 1) < 32) VLOG("image cache: memory pressure %.1f %% (some avg10): %s, limit %llu MiB, images %.0f MiB (working set %.0f MiB, MemAvailable %.0f MiB, reserve %.0f MiB)", in.psi_some10 < 0 ? 0 : in.psi_some10,
-                                                 pressed ? (in.psi_some10 >= cfg.shrink ? "shrinking" : "holding") : "eased, the RAM rule again", (unsigned long long)(lim >> 20), imgs / 1048576.0,
+                                                 pressed ? (in.psi_some10 >= shrink_mark ? "shrinking" : "holding") : "eased, the RAM rule again", (unsigned long long)(lim >> 20), imgs / 1048576.0,
                                                  in.ws_bytes / 1048576.0, in.mem_avail / 1048576.0, vktl_reserve(in.mem_total, &cfg, pressed) / 1048576.0);
     }
     g_img_lim = lim; g_img_ws = in.ws_bytes;
@@ -1946,7 +1949,7 @@ static void vka_tex_prune_locked(void) {
     // about 900 images in Mario Kart World at a 2300 MiB limit, and that took 0.8-1.2 s in one frame on Turnip (Adreno 740; each race lap met one). With a budget the
     // evictions go on in the next frames (g_prune_more) until the target is reached; the cache is over its limit by what was made meanwhile
     static uint64_t prune_frame, prune_ns; static int g_prune_more;
-    uint64_t budget_ns = (uint64_t)VKA_ENV("DM_VK_PRUNE_MS", 0) * 1000000ull, t_prune = 0;
+    uint64_t budget_ns = (uint64_t)VKA_ENV("DM_VK_PRUNE_MS", vktl_is_8gb(g_img_mem_total) ? 3 : 0) * 1000000ull, t_prune = 0;
     if (!budget_ns) g_prune_more = 0;
     if (!vktl_prune_due(total_bytes, limit_bytes, vktl_target(limit_bytes, g_img_ws, &cfg, pressed), g_prune_more)) { g_prune_more = 0; return; }
     if (g_prune_dry == cur_frame) return;   // (dry: this frame had nothing to evict; a miss after it finds nothing new)

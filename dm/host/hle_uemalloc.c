@@ -29,12 +29,12 @@
 // Slot layouts: which slots the host fills and which do nothing (up to 6; 0 ends the list); the others keep the guest's own functions
 enum { UE5, UE4_27, UE5_6, UE3, UE4_24 };
 // name: the slot of the name getter, which the rewriter reports (UE_MALLOC_SLOT); size32: the size arguments and results are 32-bit (UE3); try_malloc / try_realloc 0: no such slot
-static const struct { int name, nslot, malloc_, try_malloc, realloc_, try_realloc, free_, quantize, get_size, nothing[6]; bool size32; } k_lay[] = {
-    [UE5] = { 22, 26, 6, 7, 8, 9, 10, 11, 12, { 13, 14, 15, 19 } },      // Trim, the TLS cache setup and teardown, DumpAllocatorStats
-    [UE4_27] = { 19, 21, 3, 4, 5, 6, 7, 8, 9, { 10, 11, 12, 16 } },
-    [UE4_24] = { 17, 18, 3, 0, 4, 0, 5, 6, 7, { 8, 9, 10, 14 } },   // UE 4.24: no TryMalloc / TryRealloc (DRAGON BALL Z: KAKAROT)
-    [UE5_6] = { 26, 32, 6, 7, 8, 9, 10, 13, 14, { 15, 16, 17, 18, 19, 23 } },   // Trim, the four TLS cache calls, DumpAllocatorStats
-    [UE3] = { -1, 25, 4, 0, 5, 0, 6, 3, 20, { 13, 21, 22 }, true },   // the TLS cache flush and setup, Trim
+static const struct { int name, nslot, malloc_, try_malloc, realloc_, try_realloc, free_, quantize, get_size, trim, nothing[6]; bool size32; } k_lay[] = {
+    [UE5] = { 22, 26, 6, 7, 8, 9, 10, 11, 12, 13, { 14, 15, 19 } },      // Trim -> m_Trim; TLS cache setup/teardown, DumpAllocatorStats -> m_Nothing
+    [UE4_27] = { 19, 21, 3, 4, 5, 6, 7, 8, 9, 10, { 11, 12, 16 } },
+    [UE4_24] = { 17, 18, 3, 0, 4, 0, 5, 6, 7, 8, { 9, 10, 14 } },        // UE 4.24: no TryMalloc / TryRealloc (DRAGON BALL Z: KAKAROT)
+    [UE5_6] = { 26, 32, 6, 7, 8, 9, 10, 13, 14, 15, { 16, 17, 18, 19, 23 } },   // Trim -> m_Trim; four TLS cache calls, DumpAllocatorStats -> m_Nothing
+    [UE3] = { -1, 25, 4, 0, 5, 0, 6, 3, 20, 22, { 13, 21 }, true },      // Trim -> m_Trim; TLS cache flush and setup -> m_Nothing
 };
 static const struct { const char *build, *what; int layout; uint64_t obj, vtable, cut; uint32_t cut_insn; bool gate; } k_ue[] = {   // cut_insn: the instruction the cut leaves
     // Batman: Arkham Knight 1.0.5: the allocator object (main+0x51818c0, bss), its vtable (main+0x329a408, 25 slots), the cut (main+0x192ec14: a branch past the inlined constructor)
@@ -109,7 +109,8 @@ static void *m_Malloc32(void *self, uint32_t n, uint32_t a) { return m_Malloc(se
 static void *m_Realloc32(void *self, void *p, uint32_t n, uint32_t a) { return m_Realloc(self, p, n, a); }
 static uint32_t m_QuantizeSize32(void *self, uint32_t n, uint32_t a) { (void)self; (void)a; size_t q = plat_malloc_good_size(n); return q > UINT32_MAX ? n : (uint32_t)q; }
 static bool m_GetAllocationSize32(void *self, void *p, uint32_t *out) { (void)self; if (!p) return false; *out = (uint32_t)plat_malloc_size(p); return true; }
-static void m_Nothing(void *self) { (void)self; }   // Trim (its bool argument is ignored), the thread-local cache setup and teardown, DumpAllocatorStats
+static void m_Trim(void *self, bool bTrimThreadCaches) { (void)self; (void)bTrimThreadCaches; plat_zone_trim(g_zone); }
+static void m_Nothing(void *self) { (void)self; }   // the thread-local cache setup and teardown, DumpAllocatorStats
 static void *g_vt[NSLOT];
 static const char *g_what;
 // Observation gate OBS_UE_MALLOC, on the cut constructor call: the object in the register the gate number's upper bits name (x0), before anything calls it
@@ -162,6 +163,7 @@ static void fill(const uint8_t *vtable, int L, const char *what) {
     if (k_lay[L].try_realloc) g_vt[k_lay[L].try_realloc] = (void *)m_TryRealloc;
     g_vt[k_lay[L].free_] = (void *)m_Free;
     g_vt[k_lay[L].quantize] = s32 ? (void *)m_QuantizeSize32 : (void *)m_QuantizeSize; g_vt[k_lay[L].get_size] = s32 ? (void *)m_GetAllocationSize32 : (void *)m_GetAllocationSize;
+    if (k_lay[L].trim) g_vt[k_lay[L].trim] = (void *)m_Trim;
     for (int s = 0; s < 6 && k_lay[L].nothing[s]; s++) g_vt[k_lay[L].nothing[s]] = (void *)m_Nothing;
     g_zone = plat_zone_create("guest Unreal heap"); g_what = what;
 }

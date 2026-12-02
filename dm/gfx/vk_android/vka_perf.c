@@ -180,23 +180,33 @@ void vka_perf_frame(double period_s) {
 void vka_worker_waits(uint64_t *room_ns, uint64_t *sub_ns); uint64_t vka_worker_sub_cpu(void); void mtl_stats(uint64_t *passes, uint64_t *draws);
 const char *vka_floor_state(int *pct, int *res); void vka_present_rates(int *fps, double *hz);
 static _Atomic int g_thermal_status = -1;
+static _Atomic float g_thermal_headroom = -1.0f;
 static _Atomic uint64_t g_thermal_ts;
 static int pace_thermal(float *headroom) {   // the thermal status (-1: not available) and the headroom (NaN when the platform has none)
     static int looked; static void *mgr; static int (*st)(void *); static float (*hr)(void *, int);
     if (!looked) { looked = 1; void *h = dlopen("libandroid.so", RTLD_NOW); void *(*acq)(void) = h ? (void *(*)(void))dlsym(h, "AThermal_acquireManager") : NULL;
                    if (acq) { mgr = acq(); st = (int (*)(void *))dlsym(h, "AThermal_getCurrentThermalStatus"); hr = (float (*)(void *, int))dlsym(h, "AThermal_getThermalHeadroom"); } }
-    if (headroom) *headroom = mgr && hr ? hr(mgr, 0) : __builtin_nanf("");
+    float h = mgr && hr ? hr(mgr, 0) : __builtin_nanf("");
+    if (headroom) *headroom = h;
     int s = mgr && st ? st(mgr) : -1;
+    atomic_store_explicit(&g_thermal_headroom, (h == h && h >= 0.0f) ? h : -1.0f, memory_order_relaxed);
     atomic_store_explicit(&g_thermal_status, s, memory_order_relaxed);
     atomic_store_explicit(&g_thermal_ts, now_ns(), memory_order_relaxed);
     return s;
 }
-int vka_perf_thermal_status(void) {
+static void thermal_refresh_if_stale(void) {
     uint64_t now = now_ns(), last = atomic_load_explicit(&g_thermal_ts, memory_order_relaxed);
     if (!last || now - last >= 2000000000ull) {
-        if (atomic_compare_exchange_strong(&g_thermal_ts, &last, now)) return pace_thermal(NULL);
+        if (atomic_compare_exchange_strong(&g_thermal_ts, &last, now)) pace_thermal(NULL);
     }
+}
+int vka_perf_thermal_status(void) {
+    thermal_refresh_if_stale();
     return atomic_load_explicit(&g_thermal_status, memory_order_relaxed);
+}
+float vka_perf_thermal_headroom(void) {
+    thermal_refresh_if_stale();
+    return atomic_load_explicit(&g_thermal_headroom, memory_order_relaxed);
 }
 static void pace_cpu(char *b, size_t n) {   // "now/cap" MHz of each cpufreq policy
     size_t o = 0; b[0] = 0;

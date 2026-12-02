@@ -16,7 +16,9 @@ enum { VKTL_KEEP_FRAMES = 2,      // an image used in the current or the previou
        VKTL_WS_FRAMES = 8,        // an image used in this frame or the VKTL_WS_FRAMES before it is the scene's working set: the pressure policy never takes it back
        VKTL_GPU_FRAMES = 120 };   // an image whose content is only the GPU's (rendered, not uploaded): kept whatever its age, unless the system is stalling hard on memory; then it goes after this many unused frames and after every image that can be uploaded again
 #define VKTL_FLOOR (512 * VKTL_MIB)
+#define VKTL_8GB (8704 * VKTL_MIB)         // the 8 GB class (<= 8.5 GiB): proactive reserve, tighter PSI, soft ceiling
 #define VKTL_12GB (12 * 1024 * VKTL_MIB)   // the 12 GB class: the reserve rules below treat MemTotal at or under this differently
+static inline int vktl_is_8gb(uint64_t mem_total) { return mem_total && mem_total <= VKTL_8GB; }
 
 typedef struct {
     uint64_t mem_total, mem_avail;     // /proc/meminfo MemTotal and MemAvailable (0 = not known)
@@ -40,6 +42,8 @@ typedef struct {
 #define VKTL_PSI_HOLD 10.0
 #define VKTL_PSI_EASE 3.0
 #define VKTL_PSI_SHRINK 25.0
+#define VKTL_PSI_HOLD_8GB 5.0
+#define VKTL_PSI_SHRINK_8GB 15.0
 enum { VKTL_PSI_STEP = 8 };          // give back at most an eighth of what is not the working set in one update
 
 // The switches: DM_VK_IMG_RESERVE_MB picks the RAM reserve's rule, DM_VK_IMG_PSI the pressure policy, and the three marks the policy's thresholds
@@ -58,26 +62,29 @@ static inline vktl_cfg vktl_cfg_check(vktl_cfg c) {
     return c;
 }
 
+static inline double vktl_psi_hold(const vktl_cfg *c, uint64_t mem_total) {
+    return (vktl_is_8gb(mem_total) && c->hold == VKTL_PSI_HOLD) ? VKTL_PSI_HOLD_8GB : c->hold;
+}
+static inline double vktl_psi_shrink(const vktl_cfg *c, uint64_t mem_total) {
+    return (vktl_is_8gb(mem_total) && c->shrink == VKTL_PSI_SHRINK) ? VKTL_PSI_SHRINK_8GB : c->shrink;
+}
+
 static inline uint64_t vktl_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
 // What RAM keeps free for the game's own growth, the rest of the process and the system.
 //   DM_VK_IMG_RESERVE_MB > 0   that many MiB
-//   DM_VK_IMG_RESERVE_MB = 0   adaptive (the default): a 32nd, at least 512 MiB, and an eighth on a device of 12 GB or less while the system stalls on memory
-//                              (pressed, vktl_psi_update). The eighth is the protection the 12 GB class needs from lmkd; while the system is not stalling it costs the
-//                              cache nothing, and a cache made to give back an eighth of a 12 GB phone's RAM to a reserve nothing was asking for evicts and re-uploads the
-//                              scene's textures instead (the regression this rule fixes)
-// The small reserve is right on purpose: Android keeps MemAvailable low while it has cached apps and compressed swap to give (Mario Kart World runs at 0.7-1 GB of
-// it on a 16 GB phone), so a larger reserve would put a game that fits over the limit. With DM_VK_IMG_PSI=0 nothing tells the reserve when the system stalls, so the
-// eighth is permanent on that class, as it was before this rule: turning the pressure term off gives the build before it, not a third shape
+//   DM_VK_IMG_RESERVE_MB = 0   adaptive (the default): a 32nd, at least 512 MiB; on <= 8.5 GiB devices max(MemTotal / 8, 768 MiB) (clamped to <= MemTotal / 4, >= 512 MiB)
+//                              even at rest to avoid kswapd/zram thrashing; on 8.5-12 GiB devices an eighth while the system stalls on memory (pressed, vktl_psi_update).
 static inline uint64_t vktl_reserve(uint64_t mem_total, const vktl_cfg *c, int pressed) {
     uint64_t small = mem_total / 32; if (small < 512 * VKTL_MIB) small = 512 * VKTL_MIB;
     if (c->mb > 0) return (uint64_t)c->mb << 20;
-    // RAM saver (DM_VK_RAM_SAVER) does NOT change the reserve: a permanent eighth took the cache's headroom on a phone whose MemAvailable is low by design (Android keeps cached apps
-    // and zram: 2 GiB of 15 on the test phone), so the limit fell to the images the cache already held and the scene thrashed (OoT castle, 0.1-0.4 fps). The saver's protection
-    // is the ceiling (vktl_saver_cap), soft textures and the pressure rule above, which raises the eighth while the system really stalls
-    // With the pressure term off, the rule that was there before this one, verbatim: the eighth on the class with no floor on it (a 3 GiB device kept 384 MiB)
     if (!c->psi) return mem_total && mem_total <= VKTL_12GB ? mem_total / 8 : small;
-    // What keeps lmkd away where the game itself needs nearly all the RAM the system leaves (Ocarina of Time on an Odin 2 Portal, 11 GiB: the images grew to 3.2 GiB
-    // without one prune while MemAvailable stayed above 512 MiB, and lmkd killed the game)
+    if (vktl_is_8gb(mem_total)) {
+        uint64_t r8 = mem_total / 8;
+        if (r8 < 768 * VKTL_MIB) r8 = 768 * VKTL_MIB;
+        uint64_t max_r = mem_total / 4;
+        if (r8 > max_r) r8 = max_r;
+        return r8 > small ? r8 : small;
+    }
     if (pressed && mem_total && mem_total <= VKTL_12GB) { uint64_t big = mem_total / 8; if (big > small) return big; }
     return small;
 }
@@ -89,7 +96,8 @@ typedef struct { int pressed; } vktl_psi;   // carried between limit updates: th
 static inline int vktl_psi_update(vktl_psi *s, const vktl_cfg *c, double psi, uint64_t mem_total, uint64_t mem_avail) {
     if (!c->psi) { s->pressed = 0; return 0; }
     if (psi < 0) return s->pressed;
-    if (!s->pressed) { if (psi >= c->hold) s->pressed = 1; return s->pressed; }
+    double hold = vktl_psi_hold(c, mem_total);
+    if (!s->pressed) { if (psi >= hold) s->pressed = 1; return s->pressed; }
     if (psi < c->ease && mem_avail >= vktl_reserve(mem_total, c, 0) + 256 * VKTL_MIB) s->pressed = 0;
     return s->pressed;
 }
@@ -97,16 +105,19 @@ static inline int vktl_psi_update(vktl_psi *s, const vktl_cfg *c, double psi, ui
 // again at once) always stay. Growth needs no term of its own: entering pressure is what raises the reserve, which is the RAM rule's own cap on growth (vktl_reserve).
 // Never under the floor
 static inline uint64_t vktl_pressure_limit(uint64_t lim, const vktl_in *in, const vktl_cfg *c, int pressed) {
-    if (!pressed || in->psi_some10 < c->shrink || in->img_bytes <= in->ws_bytes) return lim;
+    if (!pressed || in->psi_some10 < vktl_psi_shrink(c, in->mem_total) || in->img_bytes <= in->ws_bytes) return lim;
     uint64_t l = in->img_bytes - (in->img_bytes - in->ws_bytes) / VKTL_PSI_STEP;
     if (l < lim) lim = l;
     return lim < VKTL_FLOOR ? VKTL_FLOOR : lim;
 }
 // RAM saver's ceiling on the limit (DM_VK_RAM_SAVER): a quarter of MemTotal (2.7 GiB on 11 GiB, 6 GiB on 24 GiB), a sixth with Strong (DM_VK_RAM_SAVER=2: 1.8 GiB on 11 GiB),
-// never under the working set (evicting that only uploads it again) or the floor. 0 = no ceiling (switch off, or MemTotal not known)
+// and on <= 8.5 GiB devices a default soft ceiling of MemTotal / 3 when DM_VK_RAM_SAVER is unset; never under the working set or the floor. 0 = no ceiling
 static inline uint64_t vktl_saver_cap(const vktl_cfg *c, uint64_t mem_total, uint64_t ws_bytes) {
-    if (!c->saver || !mem_total) return 0;
-    uint64_t cap = mem_total / (c->saver >= 2 ? 6 : 4);
+    if (!mem_total) return 0;
+    uint64_t cap = 0;
+    if (c->saver) cap = mem_total / (c->saver >= 2 ? 6 : 4);
+    else if (vktl_is_8gb(mem_total)) cap = mem_total / 3;
+    else return 0;
     if (cap < ws_bytes) cap = ws_bytes;
     return cap < VKTL_FLOOR ? VKTL_FLOOR : cap;
 }

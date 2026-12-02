@@ -89,6 +89,7 @@ PLAT_FN void *plat_zone_malloc(plat_zone_t *z, size_t n);
 PLAT_FN void *plat_zone_memalign(plat_zone_t *z, size_t align, size_t n);
 PLAT_FN void *plat_zone_realloc(plat_zone_t *z, void *p, size_t n);
 PLAT_FN void plat_zone_free(plat_zone_t *z, void *p);
+PLAT_FN void plat_zone_trim(plat_zone_t *z);
 PLAT_FN size_t plat_malloc_size(const void *p);
 PLAT_FN size_t plat_malloc_good_size(size_t n);   // the size an allocation of n bytes really gets
 // A pointer-keyed table (CFDictionary on Apple)

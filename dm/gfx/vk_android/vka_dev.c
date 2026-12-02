@@ -1492,9 +1492,11 @@ static void floor_tail_adapt(uint64_t f) {
         if (ns >= 10) { qsort(sp, (size_t)ns, sizeof *sp, cmp_dbl); span_p90 = sp[ns * 9 / 10]; }
         double budget = vka_floor_budget_ms();
         int th = vka_perf_thermal_status();
-        double engage_thr = budget * (th >= 3 ? 0.85 : 0.75);
+        float hr = vka_perf_thermal_headroom();
+        int th_guard = th >= 4 || (th >= 3 && (hr < 0.0f || hr >= 1.05f));
+        double engage_thr = budget * (th_guard ? 0.85 : 0.75);
         double release_thr = budget * 0.55;
-        int want_on = gpu_p75 > engage_thr || (th < 3 && span_p90 > budget && gpu_p75 > span_p90 * 0.55);
+        int want_on = gpu_p75 > engage_thr || (!th_guard && span_p90 > budget && gpu_p75 > span_p90 * 0.55);
         if (want_on) {
             below_cnt = 0; th_below_cnt = 0;
             if (!cur) {
@@ -1506,7 +1508,7 @@ static void floor_tail_adapt(uint64_t f) {
                 }
             }
         } else if (cur) {
-            if (th >= 3 && gpu_p75 < budget * 0.85) {
+            if (th_guard && gpu_p75 < budget * 0.85) {
                 if (++th_below_cnt >= 30) { next = 0; th_below_cnt = 0; below_cnt = 0; released_f = f; }
             } else th_below_cnt = 0;
             if (next && gpu_p75 < release_thr) {
@@ -1519,8 +1521,8 @@ static void floor_tail_adapt(uint64_t f) {
         if (next != cur) {
             atomic_store_explicit(&g_floor_need, next, memory_order_relaxed);
             if (VKA_ENV("DM_VK_GPU_FLOOR_LOG", 0))
-                VLOG("GPU clock floor (adaptive tail): %s at frame %llu (GPU p75 %.1f ms, span p90 %.1f ms, budget %.1f ms, thermal %d)",
-                     next ? "engaged" : "released", (unsigned long long)f, gpu_p75, span_p90, budget, th);
+                VLOG("GPU clock floor (adaptive tail): %s at frame %llu (GPU p75 %.1f ms, span p90 %.1f ms, budget %.1f ms, thermal %d, headroom %.2f)",
+                     next ? "engaged" : "released", (unsigned long long)f, gpu_p75, span_p90, budget, th, (double)hr);
         }
     }
     if (!next && atomic_load_explicit(&g_tail_n, memory_order_relaxed) == 0 && atomic_load_explicit(&g_floor_cur, memory_order_relaxed) > 0)

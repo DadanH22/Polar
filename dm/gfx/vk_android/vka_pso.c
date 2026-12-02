@@ -372,6 +372,7 @@ static void vka_retype_variants_startup(const vka_shlib *L, const char *dir, uin
 static void mono_cache_startup(const char *dir, uint64_t lib_hash, int gl_depth);
 static void svar_record(const vka_svar_rec *rec);
 static int vkf_int_class(uint32_t f);
+static uint64_t mem_total_mb(void);
 static void precomp_fill_dyn(VkDynamicState *out_dyn, VkPipelineDynamicStateCreateInfo *out_dy, int part);
 static VkPipelineCache shard_pc_acquire(uint64_t shader_key, int *out_slot) {
     if (out_slot) *out_slot = -1;
@@ -381,7 +382,9 @@ static VkPipelineCache shard_pc_acquire(uint64_t shader_key, int *out_slot) {
     vka_gpl_shard_ent ent = g_shard_store.table[sid];
     if (!(ent.entries & VKA_GPL_SHARD_DONE) || !ent.size) return VK_NULL_HANDLE;
 
-    int mb = VKA_ENV("DM_VK_GPL_SHARD_BUDGET_MB", VKA_ENV("DM_VK_RAM_SAVER", 0) >= 2 ? 16 : 32);
+    uint64_t mtot = mem_total_mb();
+    int def_mb = (VKA_ENV("DM_VK_RAM_SAVER", 0) >= 2 || (mtot && mtot <= 8704)) ? 16 : 32;
+    int mb = VKA_ENV("DM_VK_GPL_SHARD_BUDGET_MB", def_mb);
     if (mb < 8) mb = 8;
     size_t budget = (size_t)mb << 20;
     VkPipelineCache dead[SHARD_LRU_CAP];
@@ -2974,12 +2977,15 @@ static void *pw_main(void *a) {
     // with the game's first 3D scene loaded the phone had 1.1-1.9 GB left; four threads then ran it out (Turnip run t-tur1c: MemAvailable 0.38 GB, mprotect failing with
     // ENOMEM, a crash at 83 s). The first thread goes on as the frame path would make the same pipelines one at a time anyway
     uint32_t mem_mb = (uint32_t)VKA_ENV("DM_VK_PREWARM_MEM_MB", 2048);
+    // Thread 0 also pauses speculative prewarm when MemAvailable falls under 1024 MiB (unless DM_VK_PREWARM_MEM_MB=0)
+    // so speculative compiles yield before driving guest/host pages into zram or LMK; frame compiles (vk-psoasync) still run.
+    uint32_t my_mem_mb = !mem_mb ? 0 : (me == 0 ? (mem_mb < 1024 ? mem_mb : 1024) : mem_mb);
     // Each build goes through the gate (gate_enter: the frame's compiles first, as many at once as memory allows, a known long one alone) and holds while another build
     // of the same shader runs (gate_hold); with DM_VK_PREWARM_OVERLAP=1 each thread builds on its own and holds while any long compile runs (DM_VK_PREWARM_HEAVY_MS)
     for (;;) {
         pause_point();
-        if (me > 0 && mem_mb) { uint64_t t0 = 0, av; while ((av = mem_avail_mb()) && av < mem_mb && atomic_load(&g_pw_next) < n) { if (!t0) t0 = now_ns(); usleep(250000); pause_point(); }
-                                if (t0) atomic_fetch_add(&g_pw_memwait_ns, now_ns() - t0); }
+        if (my_mem_mb) { uint64_t t0 = 0, av; while ((av = mem_avail_mb()) && av < my_mem_mb && (atomic_load(&g_pw_next) < n || (me == 0 && atomic_load(&g_pw_next_mesh) < nm))) { if (!t0) t0 = now_ns(); usleep(250000); pause_point(); }
+                         if (t0) atomic_fetch_add(&g_pw_memwait_ns, now_ns() - t0); }
         uint32_t i = me == 0 ? atomic_fetch_add(&g_pw_next_mesh, 1) : nm;   // the mesh thread: the next mesh record while there is one
         if (i >= nm) { uint32_t q = atomic_fetch_add(&g_pw_next, 1); i = nm + q; }
         if (!offs || i >= n || i >= max) break;

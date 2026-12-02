@@ -162,7 +162,28 @@ plat_zone_t *plat_zone_create(const char *name) { (void)name; return &g_zone; } 
 void *plat_zone_malloc(plat_zone_t *z, size_t n) { (void)z; return malloc(n); }
 void *plat_zone_memalign(plat_zone_t *z, size_t align, size_t n) { (void)z; void *p = NULL; return posix_memalign(&p, align < sizeof(void *) ? sizeof(void *) : align, n) ? NULL : p; }
 void *plat_zone_realloc(plat_zone_t *z, void *p, size_t n) { (void)z; return realloc(p, n); }
-void plat_zone_free(plat_zone_t *z, void *p) { (void)z; free(p); }
+static _Atomic uint64_t g_zone_freed_since_purge, g_zone_last_purge_ns;
+void plat_zone_free(plat_zone_t *z, void *p) {
+    (void)z;
+    if (p) { atomic_fetch_add_explicit(&g_zone_freed_since_purge, (uint64_t)malloc_usable_size(p), memory_order_relaxed); free(p); }
+}
+#if defined(__ANDROID__) && !defined(M_PURGE)
+#define M_PURGE (-101)
+#endif
+void plat_zone_trim(plat_zone_t *z) {
+    (void)z;
+#ifdef M_PURGE
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    uint64_t last = atomic_load_explicit(&g_zone_last_purge_ns, memory_order_relaxed);
+    uint64_t freed = atomic_load_explicit(&g_zone_freed_since_purge, memory_order_relaxed);
+    if ((now - last >= 2000000000ull || freed >= (32ull << 20)) &&
+        atomic_compare_exchange_strong(&g_zone_last_purge_ns, &last, now)) {
+        atomic_store_explicit(&g_zone_freed_since_purge, 0, memory_order_relaxed);
+        mallopt(M_PURGE, 0);
+    }
+#endif
+}
 size_t plat_malloc_size(const void *p) { return malloc_usable_size(p); }
 size_t plat_malloc_good_size(size_t n) { return n; }   // Scudo has no such query; asking for exactly n is always right
 

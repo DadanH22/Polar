@@ -80,6 +80,7 @@ static inline void *plat_zone_malloc(plat_zone_t *z, size_t n) { return malloc_z
 static inline void *plat_zone_memalign(plat_zone_t *z, size_t align, size_t n) { return malloc_zone_memalign((malloc_zone_t *)z, align, n); }
 static inline void *plat_zone_realloc(plat_zone_t *z, void *p, size_t n) { return malloc_zone_realloc((malloc_zone_t *)z, p, n); }
 static inline void plat_zone_free(plat_zone_t *z, void *p) { malloc_zone_free((malloc_zone_t *)z, p); }
+static inline void plat_zone_trim(plat_zone_t *z) { if (z) malloc_zone_pressure_relief((malloc_zone_t *)z, 0); }
 static inline size_t plat_malloc_size(const void *p) { return malloc_size(p); }
 static inline size_t plat_malloc_good_size(size_t n) { return malloc_good_size(n); }
 

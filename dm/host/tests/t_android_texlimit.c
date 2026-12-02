@@ -135,7 +135,7 @@ int main(void) {
     CHECK(vktl_reserve(11 * GIB, &pin, 0) == 800 * MIB && vktl_reserve(11 * GIB, &pin, 1) == 800 * MIB, "DM_VK_IMG_RESERVE_MB replaces the rule, pressure or not");
     // with the pressure term off there is nothing to tell the reserve when to grow: the eighth is permanent on the class, as the build before this rule had it
     CHECK(vktl_reserve(11 * GIB, &off, 0) == 11 * GIB / 8, "DM_VK_IMG_PSI=0 keeps the eighth always (%llu MiB)", (unsigned long long)(vktl_reserve(11 * GIB, &off, 0) >> 20));
-    CHECK(vktl_reserve(3 * GIB, &off, 0) == 3 * GIB / 8 && vktl_reserve(3 * GIB, &fix, 0) == 512 * MIB, "upstream had no floor on the class (3 GiB: 384 MiB there, 512 here)");
+    CHECK(vktl_reserve(3 * GIB, &off, 0) == 3 * GIB / 8 && vktl_reserve(3 * GIB, &fix, 0) == 768 * MIB, "3 GiB: upstream 384 MiB with PSI=0, 8 GB tier clamps to 768 MiB (3 GiB / 4)");
     CHECK(vktl_reserve(15 * GIB, &off, 1) == 512 * MIB, "above the class edge, 0 and 1 keep the same reserve");
 
     // ---- the limit: images plus what RAM can still give past the reserve, the budget's share past other usage, the floor ----
@@ -344,6 +344,30 @@ int main(void) {
       // The case that failed on the phone: 15 GiB, 2 GiB available, 966 MiB of images: the limit must not fall to images + 196 MiB (the old permanent eighth)
       vktl_in lowavail = {.mem_total = 15 * GIB, .mem_avail = 2 * GIB, .img_bytes = 966 * MIB, .ws_bytes = 900 * MIB};
       CHECK(vktl_limit(&lowavail, &sv, 0) == 966 * MIB + 2 * GIB - 512 * MIB, "low MemAvailable: the saver's limit grows as without it (%llu MiB)", (unsigned long long)(vktl_limit(&lowavail, &sv, 0) >> 20)); }
+
+    // ---- <= 8.5 GiB (8 GB RAM) tier: proactive reserve, tighter PSI (5% hold / 15% shrink), MemTotal/3 soft cap, 12 GB+ untouched ----
+    { uint64_t sd870 = 7475 * MIB;
+      CHECK(vktl_is_8gb(sd870) && vktl_is_8gb(VKTL_8GB) && !vktl_is_8gb(VKTL_8GB + MIB), "8.5 GiB tier edge");
+      CHECK(vktl_reserve(sd870, &fix, 0) == sd870 / 8 && vktl_reserve(6 * GIB, &fix, 0) == 768 * MIB,
+            "8 GB tier reserve at rest: max(MemTotal/8, 768 MiB) (7.3 GiB -> %llu MiB, 6 GiB -> %llu MiB)",
+            (unsigned long long)(vktl_reserve(sd870, &fix, 0) >> 20), (unsigned long long)(vktl_reserve(6 * GIB, &fix, 0) >> 20));
+      CHECK(vktl_reserve(VKTL_8GB + MIB, &fix, 0) == 512 * MIB, "above 8.5 GiB stays at 512 MiB at rest");
+      // Tighter PSI marks on <= 8.5 GiB: hold 5%, shrink 15%, while explicit overrides are preserved
+      CHECK(vktl_psi_hold(&fix, sd870) == 5.0 && vktl_psi_shrink(&fix, sd870) == 15.0, "8 GB tier default PSI marks 5%% / 15%%");
+      CHECK(vktl_psi_hold(&fix, 11 * GIB) == 10.0 && vktl_psi_shrink(&fix, 11 * GIB) == 25.0, "11 GiB keeps 10%% / 25%%");
+      vktl_cfg ov = vktl_cfg_default(); ov.hold = 8.0; ov.shrink = 20.0;
+      CHECK(vktl_psi_hold(&ov, sd870) == 8.0 && vktl_psi_shrink(&ov, sd870) == 20.0, "explicit PSI overrides preserved on 8 GB tier");
+      vktl_psi ps8 = {0};
+      CHECK(vktl_psi_update(&ps8, &fix, 4.9, sd870, 3 * GIB) == 0 && vktl_psi_update(&ps8, &fix, 5.0, sd870, 3 * GIB) == 1, "8 GB tier enters pressure at 5%%");
+      vktl_in i8 = {.mem_total = sd870, .mem_avail = 4 * GIB, .img_bytes = 2 * GIB, .ws_bytes = 1 * GIB, .psi_some10 = 15.0};
+      CHECK(vktl_limit(&i8, &fix, 1) == 2 * GIB - (2 * GIB - 1 * GIB) / VKTL_PSI_STEP, "8 GB tier shrinks at 15%% PSI (%llu MiB)", (unsigned long long)(vktl_limit(&i8, &fix, 1) >> 20));
+      // Default MemTotal / 3 soft ceiling on <= 8.5 GiB when saver == 0, clamped >= ws_bytes
+      vktl_in big8 = {.mem_total = sd870, .mem_avail = 5 * GIB, .img_bytes = 1 * GIB, .ws_bytes = 1 * GIB};
+      CHECK(vktl_limit(&big8, &fix, 0) == sd870 / 3, "8 GB tier soft cap MemTotal/3 (%llu MiB)", (unsigned long long)(vktl_limit(&big8, &fix, 0) >> 20));
+      vktl_in ws8 = big8; ws8.ws_bytes = 3 * GIB; ws8.img_bytes = 3 * GIB;
+      CHECK(vktl_limit(&ws8, &fix, 0) == 3 * GIB, "8 GB tier soft cap never under working set (%llu MiB)", (unsigned long long)(vktl_limit(&ws8, &fix, 0) >> 20));
+      vktl_cfg sv1 = fix; sv1.saver = 1; vktl_cfg sv2 = fix; sv2.saver = 2;
+      CHECK(vktl_limit(&big8, &sv1, 0) == sd870 / 4 && vktl_limit(&big8, &sv2, 0) == sd870 / 6, "RAM saver 1/2 still tighten to /4 and /6 on 8 GB tier"); }
     if (!fails) printf("t_android_texlimit: ok\n");
     return fails != 0;
 }

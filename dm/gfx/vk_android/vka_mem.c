@@ -1947,7 +1947,17 @@ static int fb_kinds(void) {   // bit 1 shader, bit 2 texture; 0 off
     static int v = -1;
     if (v >= 0) return v;
     const char *e = getenv("DM_MEM_FILEBACK"), *k = getenv("DM_MEM_FILEBACK_KINDS");
-    int on = e && *e ? atoi(e) > 0 : 0; v = 0;   // (default off: opt-in via DM_MEM_FILEBACK=1 or launcher RAM saver)
+    int on = 0;
+    if (e && *e) {
+        on = atoi(e) > 0;
+    } else {
+        // Default on (shader pools only) for <= 8.5 GiB devices so write-once CPU shader pools stay droppable clean file pages instead of zram.
+        uint64_t mtot_kb = 0;
+        FILE *f = fopen("/proc/meminfo", "re");
+        if (f) { char ln[128]; while (fgets(ln, sizeof ln, f)) if (!strncmp(ln, "MemTotal:", 9)) { mtot_kb = strtoull(ln + 9, NULL, 10); break; } fclose(f); }
+        on = mtot_kb > 0 && mtot_kb <= 8704ull * 1024ull;
+    }
+    v = 0;
     if (on) { const char *ks = k && *k ? k : "shader"; v = (strstr(ks, "shader") ? 1 : 0) | (strstr(ks, "texture") ? 2 : 0);
               if ((v & 1) && !nvn_shader_pools_deferred()) { v &= ~1; VLOG("file-backed pools: shader kind off: DM_VK_PLACE_SHADER_POOLS=1 places shader-code pools for their address"); }
               if (v) VLOG("file-backed pools (DM_MEM_FILEBACK): %s%s%s (DM_MEM_FILEBACK_KINDS=%s), an unlinked file in %s", v & 1 ? "shader-code pools" : "", v == 3 ? " and " : "",
