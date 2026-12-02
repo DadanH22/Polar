@@ -295,9 +295,9 @@ static int vpool_pt_get(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi
     uint64_t sink = vka_mem_sink();
     if (!sink) return 0;
     uint64_t eff_sz = size ? size : (64ull << 20);
-    uint64_t np64 = (eff_sz + 0xFFFFull) >> 16;
+    uint64_t np64 = ((addr & 0xFFFFull) + eff_sz + 0xFFFFull) >> 16;
     if (np64 > VPT_MAX_PAGES) np64 = VPT_MAX_PAGES;
-    VkDeviceSize need = (VkDeviceSize)(np64 + 1) * 8u;
+    VkDeviceSize need = (VkDeviceSize)(np64 + 2) * 8u;
     uint64_t gen = vka_mem_gen();
     int idx = -1;
     for (int i = 0; i < g_nvpt; i++) if (g_vpt[i].addr == addr && g_vpt[i].size == eff_sz) { idx = i; break; }
@@ -326,7 +326,7 @@ static int vpool_pt_get(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi
         VRED_ONCE("vpool SSBO page table at %#llx (%llu bytes): allocation failed (%d)", (unsigned long long)addr, (unsigned long long)need, r);
         return 0;
     }
-    uint32_t nent = vka_vmap_fill_pt(addr, eff_sz, sink, (uint64_t *)mp, (uint32_t)(np64 + 1));
+    uint32_t nent = vka_vmap_fill_pt(addr, eff_sz, sink, (uint64_t *)mp, (uint32_t)(np64 + 2));
     vk.vkUnmapMemory(V.dev, nm);
     if (!nent) { vk.vkDestroyBuffer(V.dev, nb, NULL); vk.vkFreeMemory(V.dev, nm, NULL); return 0; }
     if (e->buf) ibm_retire(e->buf, e->mem);

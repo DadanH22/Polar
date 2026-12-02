@@ -2767,18 +2767,23 @@ uint32_t *vka_spv_vpool_ssbo(const uint32_t *w, size_t nw, uint32_t base, uint64
                 uint32_t bc[4] = {4u << 16 | OpBitcast, t_u32, uidx, idx_id};
                 if (!put_n(&o, bc, 4)) goto oom;
             }
-            uint32_t raw_pg = nb++, arr_len = nb++, n_ent = nb++, last_ent = nb++, in_rng = nb++, pg = nb++;
+            uint32_t pbias = nb++, bias = nb++, bidx = nb++;
+            uint32_t raw_pg = nb++, arr_len = nb++, n_ent = nb++, last_ent = nb++, raw_ent = nb++, in_rng = nb++, ent = nb++;
             uint32_t w0 = nb++, w1 = nb++, p0 = nb++, p1 = nb++, lo = nb++, hi = nb++;
             uint32_t lo64 = nb++, hi64 = nb++, hi_sh = nb++, base_bda = nb++;
             uint32_t in_pg = nb++, boff = nb++, off64 = nb++, addr64 = nb++;
             uint32_t seq[] = {
-                5u << 16 | OpShrL,       t_u32,      raw_pg,   uidx,     c_u32_14,
+                6u << 16 | OpAccessChain, p_unif_u32, pbias,    var_id,   c_u32_0,  c_u32_0,
+                4u << 16 | OpLoad,       t_u32,      bias,     pbias,
+                5u << 16 | OpIAdd_,      t_u32,      bidx,     uidx,     bias,
+                5u << 16 | OpShrL,       t_u32,      raw_pg,   bidx,     c_u32_14,
                 5u << 16 | OpArrLen,     t_u32,      arr_len,  var_id,   0,
                 5u << 16 | OpShrL,       t_u32,      n_ent,    arr_len,  c_u32_1,
                 5u << 16 | OpISub_,      t_u32,      last_ent, n_ent,    c_u32_1,
-                5u << 16 | OpULt,        t_bool,     in_rng,   raw_pg,   last_ent,
-                6u << 16 | OpSelect_,    t_u32,      pg,       in_rng,   raw_pg,   last_ent,
-                5u << 16 | OpShl,        t_u32,      w0,       pg,       c_u32_1,
+                5u << 16 | OpIAdd_,      t_u32,      raw_ent,  raw_pg,   c_u32_1,
+                5u << 16 | OpULt,        t_bool,     in_rng,   raw_ent,  last_ent,
+                6u << 16 | OpSelect_,    t_u32,      ent,      in_rng,   raw_ent,  last_ent,
+                5u << 16 | OpShl,        t_u32,      w0,       ent,      c_u32_1,
                 5u << 16 | OpIAdd_,      t_u32,      w1,       w0,       c_u32_1,
                 6u << 16 | OpAccessChain, p_unif_u32, p0,      var_id,   c_u32_0,  w0,
                 4u << 16 | OpLoad,       t_u32,      lo,       p0,
@@ -2788,7 +2793,7 @@ uint32_t *vka_spv_vpool_ssbo(const uint32_t *w, size_t nw, uint32_t base, uint64
                 4u << 16 | OpUConv,      t_u64,      hi64,     hi,
                 5u << 16 | OpShl,        t_u64,      hi_sh,    hi64,     c_u64_32,
                 5u << 16 | OpBitOr,      t_u64,      base_bda, lo64,     hi_sh,
-                5u << 16 | OpBitAnd,     t_u32,      in_pg,    uidx,     c_u32_3fff,
+                5u << 16 | OpBitAnd,     t_u32,      in_pg,    bidx,     c_u32_3fff,
                 5u << 16 | OpShl,        t_u32,      boff,     in_pg,    c_u32_2,
                 4u << 16 | OpUConv,      t_u64,      off64,    boff,
                 5u << 16 | OpIAdd_,      t_u64,      addr64,   base_bda, off64,

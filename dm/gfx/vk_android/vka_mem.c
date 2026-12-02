@@ -1055,33 +1055,39 @@ int vka_vmap_range_info(uint64_t addr, uint64_t limit, uint64_t *max_end, uint64
     return nr > 0;
 }
 uint32_t vka_vmap_fill_pt(uint64_t addr, uint64_t size, uint64_t sink_bda, uint64_t *pt, uint32_t max_entries) {
-    if (!size || max_entries < 2 || !sink_bda) return 0;
-    uint64_t np64 = (size + 0xFFFFull) >> 16;
-    if (np64 > (uint64_t)(max_entries - 1)) np64 = (uint64_t)(max_entries - 1);
+    if (!size || max_entries < 3 || !sink_bda) return 0;
+    // Align the page table to 64 KiB so every entry lies inside one NVN 64 KiB virtual-pool run (no boundary drops
+    // when an SSBO starts at a non-64 KiB-aligned offset like 0x...c000). pt[0] holds the word bias ((addr & 0xFFFF) >> 2),
+    // pt[1..np] hold the 64 KiB page BDAs starting at (addr & ~0xFFFF), and pt[np + 1] holds the trailing sink sentinel.
+    uint64_t sub = addr & 0xFFFFull;
+    uint64_t base = addr - sub;
+    uint64_t np64 = (sub + size + 0xFFFFull) >> 16;
+    if (np64 > (uint64_t)(max_entries - 2)) np64 = (uint64_t)(max_entries - 2);
     uint32_t np = (uint32_t)np64;
-    for (uint32_t i = 0; i <= np; i++) pt[i] = sink_bda;   // all pages + trailing sentinel default to 64 KiB zero sink
-    if (!atomic_load_explicit(&g_nvm_a, memory_order_relaxed)) return np + 1;
-    uint64_t end = addr + ((uint64_t)np << 16);
+    pt[0] = sub >> 2;
+    for (uint32_t i = 1; i <= np + 1; i++) pt[i] = sink_bda;   // all pages + trailing sentinel default to 64 KiB zero sink
+    if (!atomic_load_explicit(&g_nvm_a, memory_order_relaxed)) return np + 2;
+    uint64_t end = base + ((uint64_t)np << 16);
     pthread_rwlock_rdlock(&g_rw);
-    int vi = vm_find((uintptr_t)addr);
-    if (vi < 0 || g_vm[vi].vhi <= addr) vi++;
+    int vi = vm_find((uintptr_t)base);
+    if (vi < 0 || g_vm[vi].vhi <= base) vi++;
     for (; vi < g_nvm && g_vm[vi].vlo < end; vi++) {
-        uint64_t a = addr > g_vm[vi].vlo ? addr : g_vm[vi].vlo;
+        uint64_t a = base > g_vm[vi].vlo ? base : g_vm[vi].vlo;
         uint64_t b = end < g_vm[vi].vhi ? end : g_vm[vi].vhi;
         if (b <= a) continue;
-        uint64_t rel = a - addr;
+        uint64_t rel = a - base;
         uint64_t p0 = (rel + 0xFFFFull) >> 16;   // first 64 KiB page starting at or after a
         for (uint64_t p = p0; p < np; p++) {
-            uint64_t va = addr + (p << 16);
+            uint64_t va = base + (p << 16);
             if (va + 0x10000ull > b) break;
             uintptr_t pa = g_vm[vi].plo + (uintptr_t)(va - g_vm[vi].vlo);
             int pi = sg_find(pa);
             if (pi >= 0 && g_sg[pi].bda && pa >= g_sg[pi].lo && pa + 0x10000ull <= g_sg[pi].hi)
-                pt[p] = g_sg[pi].bda + (uint64_t)(pa - g_sg[pi].lo);
+                pt[p + 1] = g_sg[pi].bda + (uint64_t)(pa - g_sg[pi].lo);
         }
     }
     pthread_rwlock_unlock(&g_rw);
-    return np + 1;
+    return np + 2;
 }
 
 // Raw global memory's sink (dmsh_abi.h DMSH_GMEM_MAP_*, entry 0's words 6 and 7; vk_android_spv.py gmem_sink) and virtual-pool SSBO OOB/hole sink:
