@@ -250,10 +250,18 @@ static int cpuw_take(uint64_t s, int add) {   // add: insert; else: remove and s
     return vksm_del(&g_cpuw, s);
 }
 
+static void img_unchanged_invalidate(vka_img *im) {
+    if (!im) return;
+    if (im->last_mem) { free(im->last_mem); im->last_mem = NULL; }
+    im->last_mem_sz = 0;
+    if (im->last_lin) { free(im->last_lin); im->last_lin = NULL; }
+    im->last_lin_sz = 0;
+}
 static _Atomic int g_bc_dirty_n;   // live uncompressed block-storage images with pending deferred BC alias flushes
 static void img_destroy(void *arg) {
     vka_img *im = arg;
     if (im->bc_dirty) { im->bc_dirty = 0; atomic_fetch_sub_explicit(&g_bc_dirty_n, 1, memory_order_relaxed); }
+    img_unchanged_invalidate(im);
     if (im->par) {   // a level child: its views only (the image and its memory are its parent's)
         for (view_ent *v = im->views, *n; v; v = n) { n = v->next; vk.vkDestroyImageView(V.dev, v->v, NULL); free(v); }
         free(im->snap); free(im); return; }
@@ -729,7 +737,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
 enum { ST_ZERO, ST_FILL, ST_TRACK, ST_SPARSE };
 int nvn_flushed(const void *p, uint64_t n);   // hle_nvn.c
 static int mem_any(const uint8_t *p, uint64_t n) { uint64_t i = 0, v; for (; i + 8 <= n; i += 8) { memcpy(&v, p + i, 8); if (v) return 1; } for (; i < n; i++) if (p[i]) return 1; return 0; }
-static uint64_t g_st_up[4], g_reup;
+static uint64_t g_st_up[4], g_reup, g_reup_unchanged_skip;
 // Time and bytes of uploads from guest memory (deswizzle / row copy into scratch and the copy commands), on the replay thread: the [longframe] line's "texture uploads ... MB / ms"
 // (hle_nvn.c mtl_upload_ns_take, mtl_upload_bytes; stubs that said 0 until 2026-11-03)
 static _Atomic uint64_t g_up_ns, g_up_bytes;
@@ -1118,12 +1126,46 @@ static int img_edges_clean(vka_img *im) {
                                   (unsigned long long)im->serial, im->w, im->h, im->d.format, (unsigned long long)g_edge_skips);
     return 1;
 }
+enum { UNCHANGED_SKIP_MAX = 65536 };
+static int unchanged_skip_elig(vka_img *im) {
+    if (!VKA_ENV("DM_VK_TEX_UNCHANGED_SKIP", 1)) return 0;
+    if (!im || im->gpu_owned || im->is_video || im->vpool || im->par || im->nkids) return 0;
+    if (im->bc_alias || im->bc_has_alias || im->m.z || im->rs || im->samples != 1) return 0;
+    if (im->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_SPARSE)) return 0;
+    if (!im->mem || !im->L.size || im->L.size > UNCHANGED_SKIP_MAX || img_pool_dead(im)) return 0;
+    if (dm_guest_unmapped((uintptr_t)im->mem, im->L.size)) return 0;
+    return 1;
+}
+static int gw_has_pending(const uint8_t *mem, uint64_t n) {
+    if (!g_ngw || !mem || !n) return 0;
+    uint64_t a = (uint64_t)(uintptr_t)mem, b = a + n, done = vka_done();
+    for (int i = 0; i < g_ngw; i++) {
+        const gw_t *w = &g_gw[i];
+        if (w->fence && w->fence <= done) continue;
+        if (w->hi > a && w->lo < b) return 1;
+    }
+    return 0;
+}
+static void img_last_mem_save(vka_img *im, const tex_t *t, int has_override) {
+    if (im->last_lin) { free(im->last_lin); im->last_lin = NULL; im->last_lin_sz = 0; }
+    if (has_override || !unchanged_skip_elig(im) || t->L.size != im->L.size || t->mem != im->mem) {
+        if (im->last_mem) { free(im->last_mem); im->last_mem = NULL; im->last_mem_sz = 0; }
+        return;
+    }
+    if (im->last_mem_sz != (uint32_t)t->L.size) {
+        free(im->last_mem);
+        im->last_mem = malloc(t->L.size);
+        im->last_mem_sz = im->last_mem ? (uint32_t)t->L.size : 0;
+    }
+    if (im->last_mem) memcpy(im->last_mem, t->mem, t->L.size);
+}
 static void upload_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   // stamp, protect, then read (nvn_mtl.m pkg_upload): a write during the copy is seen at the next check
     im->stamp = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size);
     img_edges_take(im);
     if (vka_nan_on()) im->hash = mem_hash(t->mem, t->L.size);
     uint8_t *c = im->vpool ? NULL : gw_content(t->mem, t->L.size, &im->gw_seen);   // (a sparse pool's storage is read through its page table: upload_)
     if (!c && !im->vpool) c = unmapped_content(t);
+    img_last_mem_save(im, t, c != NULL);
     if (c) { tex_t tc = *t; tc.mem = c; upload(im, &tc, cb); free(c); g_gw_over++; } else upload(im, t, cb);
     if (vka_nan_on()) { im->head = mem_hash(t->mem, t->L.size < 64 ? t->L.size : 64); im->up_fence = vka_fence_last() + 1;
         if (!im->snap) im->snap = malloc(256); if (im->snap) memcpy(im->snap, t->mem, t->L.size < 256 ? t->L.size : 256); }
@@ -1131,6 +1173,7 @@ static void upload_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   
 static void upload_fill(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   // the same without tracking (ST_FILL)
     uint8_t *c = im->vpool ? NULL : gw_content(t->mem, t->L.size, &im->gw_seen);
     if (!c && !im->vpool) c = unmapped_content(t);
+    img_last_mem_save(im, t, c != NULL);
     if (c) { tex_t tc = *t; tc.mem = c; upload(im, &tc, cb); free(c); g_gw_over++; } else upload(im, t, cb);
 }
 static size_t linear_stride(const nvn_texdesc *d, uint32_t fallback_stride, size_t pitch) {
@@ -1150,6 +1193,7 @@ static int upload_rows_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb, 
     if (r0 >= r1) r0 = 0, r1 = by;
     im->stamp = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size);   // stamp, protect, then read (upload_tracked)
     img_edges_take(im);
+    img_unchanged_invalidate(im);
     vka_span s; if (!vka_scratch(pitch * (r1 - r0), 16, &s)) return 1;
     for (uint32_t y = r0; y < r1; y++) memcpy(s.ptr + (size_t)(y - r0) * pitch, t->mem + (size_t)y * st, pitch);
     uint32_t y0 = r0 * f->bh, y1 = r1 * f->bh > im->h ? im->h : r1 * f->bh;
@@ -1172,6 +1216,7 @@ static int upload_bands_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb,
     im->gw_seen = seen;
     im->stamp = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size);   // stamp, protect, then read (upload_tracked)
     img_edges_take(im);
+    img_unchanged_invalidate(im);
     uint64_t up = 0;
     uint8_t *bst = NULL; uint32_t bst_cap = 0;
     for (uint32_t lv = 0; lv < im->levels; lv++) {
@@ -1441,6 +1486,7 @@ static int img_rebase(vka_img *im, uint32_t base, VkCommandBuffer cb) {
     uint32_t ob = im->base, ol = im->levels; uint64_t obytes = im->bytes;
     g_img_bytes -= im->bytes;
     im->img = n->img; im->m = n->m; im->views = NULL; im->usage = n->usage; im->cflags = n->cflags; im->nvf = n->nvf; memcpy(im->vf, n->vf, sizeof im->vf); im->w = n->w; im->h = n->h; im->levels = n->levels; im->base = n->base; im->bytes = n->bytes; im->fl = n->fl;
+    img_unchanged_invalidate(im);
     im->rs = n->rs; im->va = n->va; im->rs_tw = n->rs_tw; im->rs_th = n->rs_th; im->bfloor = n->bfloor; im->bneed = n->bneed; im->dcap = n->dcap;   // (old's address space, still counted, goes back
                                                                                                                            // at its img_destroy: a finer start is tried again once enough is free)
     free(n);
@@ -1566,6 +1612,7 @@ static int img_own(vka_img *im, VkCommandBuffer cb) {   // caller holds g_tmu; 1
     n->inited = 1;
     VkImage oi = im->img; vka_imem om = im->m; void *ov = im->views;
     im->img = n->img; im->m = n->m; im->views = NULL; im->usage = n->usage; im->bytes = n->bytes; im->fl = n->fl;
+    img_unchanged_invalidate(im);
     n->img = oi; n->m = om; n->views = ov; n->bytes = 0;
     if (im->holds) { n->zold = im->zold; im->zold = n; }   // (a holder may read im->img unlocked: the old image stays until it lets go, vka_tex_drop)
     else vka_after(vka_fence_last() + 1, img_destroy, n);   // (after the submission being recorded, which may hold commands that read it)
@@ -1740,6 +1787,7 @@ static int soft_harden(vka_img *im, VkCommandBuffer cb, const char *why) {
     if (im->gpu_owned) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 4) VRED("soft texture serial %llu: %s after the GPU wrote it: made whole from its storage, which does not hold those writes (open)", (unsigned long long)im->serial, why); }
     VkImage oi = im->img; vka_imem om = im->m; void *ov = im->views; uint64_t ob = im->bytes; uint32_t ow = im->w, oh = im->h;
     im->img = n->img; im->m = n->m; im->views = NULL; im->usage = n->usage; im->bytes = n->bytes; im->w = n->w; im->h = n->h; im->levels = n->levels; im->base = 0;
+    img_unchanged_invalidate(im);
     im->cflags = n->cflags; im->nvf = n->nvf; memcpy(im->vf, n->vf, sizeof im->vf); im->fl = n->fl; im->pool_fit = n->pool_fit;   // (the new image's format list, as img_storage_upgrade takes it)
     n->img = oi; n->m = om; n->views = ov; n->bytes = 0; g_img_bytes -= ob;
     if (im->holds) { n->zold = im->zold; im->zold = n; }   // (a holder may read im->img unlocked: the old image stays until it lets go, vka_tex_drop)
@@ -2266,6 +2314,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
             if (revived) {
                 im->pdead = 0; im->track = (im->mode == ST_TRACK);
                 im->serial = t->serial;
+                img_unchanged_invalidate(im);
             }
             if (t->pool && (im->pool != t->pool || revived)) { uint64_t fin = nvn_pool_fin(), g = nvn_pool_live(t->pool, NULL, NULL); if (g) { im->pool = t->pool; im->pfin = fin; im->pgen = g; im->cpu_vis = !(t->pool->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL)) ? 1 : 0; } } }
         if (!im && t->mem && VKA_ENV("DM_VK_SHARE_MISS", 0)) {   // a new image although a live one is at the same storage, and why (DM_VK_SHARE_MISS=1)
@@ -2307,6 +2356,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
             for (vka_img *o = live_first(t->mem, &blk); o; o = live_next(o, t->mem, &blk)) {
                 if (bc_alias_match(o, t->mem, &t->d, &f)) {
                     o->bc_has_alias = 1;
+                    img_unchanged_invalidate(o);
                     if (!bc_src && o->gpu_owned) {
                         bc_src = o; bc_src->refs++; bc_src->holds++;
                     }
@@ -2352,6 +2402,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
                 if (copied > 0) {
                     vka_barrier(cb);
                     im->gpu_owned = 1;
+    img_unchanged_invalidate(im);
                     im->vmin = 0;
                     uint64_t fnow = vka_fence_last();
                     if (bc_src->last_fence < fnow) bc_src->last_fence = fnow;
@@ -2653,6 +2704,7 @@ void vka_img_written_at(vka_img *im, const char *file, int line) {
     uint64_t cur_frame = vka_frame();
     int new_write_frame = im->write_frame != cur_frame;
     im->gpu_owned = 1;
+    img_unchanged_invalidate(im);
     im->write_frame = cur_frame;
     if (im->last_frame < cur_frame) im->last_frame = cur_frame;
     im->last_fence = vka_fence_last();
@@ -3520,6 +3572,7 @@ static int img_storage_upgrade(vka_img *im, VkCommandBuffer cb, VkFormat need) {
     vka_barrier(cb);
     VkImage oi = im->img; vka_imem od = im->m; void *ov = im->views; uint64_t ob = im->bytes;
     im->img = n->img; im->m = n->m; im->views = NULL; im->usage = n->usage; im->cflags = n->cflags; im->nvf = n->nvf; memcpy(im->vf, n->vf, sizeof im->vf); im->bytes = n->bytes; im->fl = n->fl;   // (the new image's list whole: its learned formats too, need among them)
+    img_unchanged_invalidate(im);
     n->img = oi; n->m = od; n->views = ov; n->bytes = ob; g_img_bytes -= ob;
     if (im->holds) { n->zold = im->zold; im->zold = n; }
     else vka_after(vka_fence_last() + 1, img_destroy, n);
@@ -4191,6 +4244,15 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         nvn_tex_layout(&t.d, &t.L);
         if (im->vtrack) { sparse_refresh(im, cb); g_reup++; n_up++; continue; }
         if (!im->wt && !im->track && (im->span = nvn_dirty_span(t.mem, t.L.size))) im->track = 1;
+        if (unchanged_skip_elig(im) && im->last_mem && im->last_mem_sz == im->L.size && !gw_has_pending(im->mem, im->L.size)) {
+            uint64_t st = im->track ? nvn_dirty_now() : 0;
+            if (im->track) nvn_dirty_protect(im->mem, im->L.size);
+            if (memcmp(im->last_mem, im->mem, im->L.size) == 0) {
+                if (im->track) { im->stamp = st; img_edges_take(im); }
+                g_reup_unchanged_skip++;
+                continue;
+            }
+        }
         if (im->track) upload_tracked(im, &t, cb); else upload_fill(im, &t, cb);
         g_reup++; n_up++;
     }
@@ -4201,6 +4263,30 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         tex_region_write_t *w = &g_reg_writes[i];
         vka_img *im = w->im;
         if (!im->gpu_owned && !img_pool_dead(im)) {
+            if (im->last_mem) { free(im->last_mem); im->last_mem = NULL; im->last_mem_sz = 0; }
+            int lin_elig = unchanged_skip_elig(im) && im->levels == 1 && im->layers == 1 && im->depth == 1 && im->f.kind < 3 && !im->base &&
+                           w->level == 0 && w->layer == 0 && w->z == 0 && w->x >= 0 && w->y >= 0 && (w->x % (int32_t)im->f.bw) == 0 && (w->y % (int32_t)im->f.bh) == 0;
+            size_t full_row = 0, full_sz = 0, w_row = 0; uint32_t x0 = 0, y0 = 0, w_by = 0;
+            if (lin_elig) {
+                uint32_t fbx = (im->w + im->f.bw - 1) / im->f.bw, fby = (im->h + im->f.bh - 1) / im->f.bh;
+                full_row = (size_t)fbx * im->f.bpb; full_sz = full_row * fby;
+                uint32_t wbx = (w->w + im->f.bw - 1) / im->f.bw; w_by = (w->h + im->f.bh - 1) / im->f.bh;
+                w_row = (size_t)wbx * im->f.bpb;
+                x0 = (uint32_t)w->x / im->f.bw; y0 = (uint32_t)w->y / im->f.bh;
+                if (!full_sz || full_sz > UNCHANGED_SKIP_MAX || (size_t)y0 + w_by > fby || (size_t)x0 + wbx > fbx || w_row * w_by != w->size) lin_elig = 0;
+            }
+            if (lin_elig && im->last_lin && im->last_lin_sz == full_sz) {
+                int same = 1;
+                for (uint32_t y = 0; y < w_by; y++) {
+                    if (memcmp(im->last_lin + (size_t)(y0 + y) * full_row + (size_t)x0 * im->f.bpb, w->data + (size_t)y * w_row, w_row) != 0) { same = 0; break; }
+                }
+                if (same) {
+                    g_reup_unchanged_skip++;
+                    free(w->data);
+                    unref_locked(im);
+                    continue;
+                }
+            }
             vka_span s;
             if (vka_scratch(w->size, 16, &s)) {
                 for (int j = 0; j < i; j++) if (reg_write_overlap(&g_reg_writes[j], w)) { vka_barrier(cb); break; }
@@ -4223,10 +4309,25 @@ void vka_tex_prepare(VkCommandBuffer cb) {
                 any_rw = 1;
                 atomic_fetch_add_explicit(&g_up_bytes, w->size, memory_order_relaxed);
                 g_reup++;
+                if (lin_elig) {
+                    if (im->last_lin && im->last_lin_sz == full_sz) {
+                        for (uint32_t y = 0; y < w_by; y++)
+                            memcpy(im->last_lin + (size_t)(y0 + y) * full_row + (size_t)x0 * im->f.bpb, w->data + (size_t)y * w_row, w_row);
+                    } else if (w->x == 0 && w->y == 0 && w->w == im->w && w->h == im->h && w->size == full_sz) {
+                        free(im->last_lin);
+                        im->last_lin = malloc(full_sz);
+                        im->last_lin_sz = im->last_lin ? (uint32_t)full_sz : 0;
+                        if (im->last_lin) memcpy(im->last_lin, w->data, full_sz);
+                    } else if (im->last_lin) {
+                        free(im->last_lin); im->last_lin = NULL; im->last_lin_sz = 0;
+                    }
+                } else if (im->last_lin) {
+                    free(im->last_lin); im->last_lin = NULL; im->last_lin_sz = 0;
+                }
                 static int n_rw_log;
                 if (n_rw_log++ < 16) VLOG("region write serial %llu: %ux%u at [%d,%d] level %u layer %u (%zu bytes copied to image)",
                                          (unsigned long long)im->serial, w->w, w->h, w->x, w->y, w->level, w->layer, w->size);
-            } else redo_add_locked(im);   // no staging: the storage holds the write, read it again at the next prepare
+            } else { img_unchanged_invalidate(im); redo_add_locked(im); }   // no staging: the storage holds the write, read it again at the next prepare
         }
         free(w->data);
         unref_locked(im);
@@ -4280,7 +4381,9 @@ void vka_tex_prepare(VkCommandBuffer cb) {
                 if (!im->from_mem && (w->kind == GW_OPAQUE || !GW_TAKES_UNINIT(im))) continue;
                 im->from_mem = 1;
                 tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
+                img_unchanged_invalidate(im);
                 if (im->track) upload_tracked(im, &t, cb); else upload_fill(im, &t, cb);
+                img_unchanged_invalidate(im);   // GPU-written storage: never cache as pure CPU bytes
                 g_gw_late++; if (g_gw_late <= 8 || !(g_gw_late & (g_gw_late - 1))) VLOG("textures re-uploaded after a GPU write into their storage: %llu (uploads that applied pending GPU writes: %llu; pages raw global memory stores wrote: %llu)", (unsigned long long)g_gw_late, (unsigned long long)g_gw_over, (unsigned long long)g_gml_pages);
                 if (g_gw_late <= 8) VLOG("texture serial %llu %ux%u format %#x: a GPU write into its storage (%s %#llx+%#llx) is done, re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format,
                                           w->kind == GW_COPY ? "copy" : w->kind == GW_FILL ? "fill" : w->kind == GW_UPDATE ? "inline update" : "store", (unsigned long long)w->lo, (unsigned long long)(w->hi - w->lo));
@@ -4370,6 +4473,16 @@ void vka_tex_prepare(VkCommandBuffer cb) {
             if (img_edges_clean(im)) continue;
             size_t lo, hi;
             if (!nvn_dirty_bounds_since(im->span, im->mem, size, im->stamp, &lo, &hi)) continue;
+            if (!wbf && unchanged_skip_elig(im) && im->last_mem && im->last_mem_sz == size && !gw_has_pending(im->mem, size)) {
+                uint64_t st = nvn_dirty_now();
+                nvn_dirty_protect(im->mem, size);
+                if (memcmp(im->last_mem, im->mem, size) == 0) {
+                    im->stamp = st;
+                    img_edges_take(im);
+                    g_reup_unchanged_skip++;
+                    continue;
+                }
+            }
             tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
             if (wbf) { uint64_t k = ++g_wbf_up; if (k <= 4 || !(k & (k - 1))) VLOG("texture serial %llu %ux%u format %#x: the CPU wrote it after its copy-back, its written part uploaded (%llu so far; %llu scans waited for a copy-back; DM_VK_WB_FOLLOW=0 turns this off)",
                                                                          (unsigned long long)im->serial, im->w, im->h, im->d.format, (unsigned long long)k, (unsigned long long)g_wbf_waits); }
@@ -4378,6 +4491,17 @@ void vka_tex_prepare(VkCommandBuffer cb) {
             if (upload_bands_tracked(im, &t, cb, lo, hi, im->stamp)) { if (g_reup++ < 8) VLOG("texture serial %llu %ux%u format %#x: the bands of its storage that changed re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format); continue; }
             upload_tracked(im, &t, cb);
             if (g_reup++ < 8) VLOG("texture serial %llu %ux%u format %#x flags %#x target %d: its storage changed, re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format, im->d.flags, im->d.target);
+        }
+    }
+    {
+        static uint64_t uc_fr, uc_prev;
+        uint64_t fr = vka_frame();
+        if (!uc_fr) uc_fr = fr ? fr : 1;
+        else if (fr >= uc_fr + 300) {
+            uint64_t d = g_reup_unchanged_skip - uc_prev;
+            if (d) VLOG("micro texture re-uploads (f%llu): unchanged re-uploads skipped %llu (%.1f/frame, total %llu; DM_VK_TEX_UNCHANGED_SKIP=0 to disable)",
+                        (unsigned long long)fr, (unsigned long long)d, (double)d / (double)(fr - uc_fr), (unsigned long long)g_reup_unchanged_skip);
+            uc_fr = fr; uc_prev = g_reup_unchanged_skip;
         }
     }
     if (sp_diag_on()) {

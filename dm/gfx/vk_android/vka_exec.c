@@ -202,7 +202,7 @@ static void post(pop o) {
 // Costs: a query pool of OQ_N (a few hundred KB of driver memory), 16 more bytes per posted report, one vkGetQueryPoolResults per counted report on the completion thread.
 // The replay statistics (DM_VK_STATS) print "occlusion queries per frame: ..."
 enum { OQ_N = 16384, OQ_RB = 256 };   // queries in the ring; results read at a time
-static struct { VkQueryPool pool; int precise; PFN_vkCmdBeginQuery begin; PFN_vkCmdEndQuery end; PFN_vkResetQueryPool hreset; PFN_vkGetQueryPoolResults get; } OQ;
+static struct { VkQueryPool pool; int has_precise, precise; PFN_vkCmdBeginQuery begin; PFN_vkCmdEndQuery end; PFN_vkResetQueryPool hreset; PFN_vkGetQueryPoolResults get; } OQ;
 static int g_oq = -1;                           // 1 counted; 0 not counted (DM_VK_OCCLUSION=0, no device, no host query reset or no pool); -1 not decided yet
 static uint64_t g_oq_fake;                      // monotonic counter returned when DM_VK_OCCLUSION=0 so report[i] - report[i-1] is non-zero
 static int g_oq_count, g_oq_fresh, g_oq_open, g_oq_reported;   // a samples-passed reset came (draws count); a reset since the last report (its count starts from 0); a query is active in the open pass; a report came since the last reset
@@ -223,7 +223,8 @@ static int oq_on(void) {
     OQ.hreset = (PFN_vkResetQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkResetQueryPool"); OQ.get = (PFN_vkGetQueryPoolResults)vk.vkGetDeviceProcAddr(V.dev, "vkGetQueryPoolResults");
     PFN_vkCreateQueryPool create = (PFN_vkCreateQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkCreateQueryPool");
     if (!f12.hostQueryReset || !OQ.hreset) { VRED("occlusion queries: the device has no host query reset: every samples-passed report writes 1"); return 0; }
-    OQ.precise = f2.features.occlusionQueryPrecise != 0 && VKA_ENV("DM_VK_OCCLUSION_PRECISE", 1);
+    OQ.has_precise = f2.features.occlusionQueryPrecise != 0;
+    OQ.precise = OQ.has_precise && VKA_ENV("DM_VK_OCCLUSION_PRECISE", 1);
     VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = OQ_N};
     VkResult r = create && OQ.begin && OQ.end && OQ.get ? create(V.dev, &ci, NULL, &OQ.pool) : VK_ERROR_FEATURE_NOT_PRESENT;
     if (r) { OQ.pool = VK_NULL_HANDLE; VRED("occlusion queries: no query pool (%d): every samples-passed report writes 1", r); return 0; }
@@ -231,9 +232,10 @@ static int oq_on(void) {
     VLOG("occlusion queries: counted on the GPU (%s; a ring of %d; DM_VK_OCCLUSION=0: the constant 1)", OQ.precise ? "precise counts" : "not precise: a nonzero count for any sample", OQ_N);
     return g_oq = 1;
 }
-typedef struct { VkCommandBuffer cb; uint32_t q, end; } oq_arg;
-static void oq_cmd(const void *a) { oq_arg w; memcpy(&w, a, sizeof w); if (w.end) OQ.end(w.cb, OQ.pool, w.q); else OQ.begin(w.cb, OQ.pool, w.q, OQ.precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0); }
-static void oq_rec(uint32_t q, uint32_t end) { oq_arg w = {g_cb, q, end}; if (!vka_enc_call(oq_cmd, &w, sizeof w)) oq_cmd(&w); }   // in order with the encoder's calls
+static void oq_rec(uint32_t q, uint32_t end) {
+    if (end) { if (!vka_enc_query(g_cb, OQ.pool, (void *)OQ.end, q, UINT32_MAX)) OQ.end(g_cb, OQ.pool, q); }
+    else { uint32_t fl = OQ.precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0; if (!vka_enc_query(g_cb, OQ.pool, (void *)OQ.begin, q, fl)) OQ.begin(g_cb, OQ.pool, q, fl); }
+}
 static void oq_close(void) { if (g_oq_open) { g_oq_open = 0; oq_rec((uint32_t)((g_oq_head - 1) % OQ_N), 1); vka_draw_run_break(); } }   // (an instanced run is not extended past the query)
 void vka_oq_pass_end(void) { oq_close(); }   // vka_draw.c: the pass ends, or a clear is recorded inside it
 void vka_oq_draw(void) {   // vka_draw.c: a draw about to be recorded in the open pass; while counting, the pass's first draw (or the first after a report or a clear) begins a query
@@ -282,16 +284,48 @@ static void oq_sub_commit(void) {
     }
     if (g_oq_reported && VKA_ENV("DM_VK_OQ_PAUSE_IDLE", 1)) g_oq_count = 0;
 }
-static void oq_done(const pop *o, uint64_t ticks) {   // post_run, after the fence of the submission that recorded o
-    pthread_mutex_lock(&g_oq_mu);
+// Batched completion-thread readback and host query reset across all occlusion ops in one submission: turns ~520 single-query vkGetQueryPoolResults + vkResetQueryPool calls
+// into 2-3 batched reads and 1-2 batched range resets under a single g_oq_mu lock, while keeping exact report write order with events/timestamps.
+typedef struct {
+    uint64_t r0, r1;           // pending contiguous reset range [r0, r1)
+    uint64_t c0, c1;           // read-ahead cache [c0, c1) in buf
+    uint64_t buf[2 * OQ_RB];   // cached {result, avail} pairs
+    int get_err, locked;
+} oq_batch_t;
+static void oq_hreset_range(uint64_t q0, uint64_t q1) {
+    for (uint64_t q = q0; q < q1;) {
+        uint32_t s = (uint32_t)(q % OQ_N), k = (uint32_t)(q1 - q < OQ_N - s ? q1 - q : OQ_N - s);
+        OQ.hreset(V.dev, OQ.pool, s, k);
+        q += k;
+    }
+    atomic_store_explicit(&g_oq_ready, q1 + OQ_N, memory_order_release);
+}
+static void oq_batch_step(oq_batch_t *b, const pop *ops, int idx, int n, uint64_t ticks) {
+    const pop *o = &ops[idx];
+    if (!b->locked) { pthread_mutex_lock(&g_oq_mu); b->locked = 1; }
     if (o->kind == 5 || o->kind == 9) {
-        uint64_t sum = o->v, r[2 * OQ_RB];   // (the draws that count 1)
-        for (uint64_t q = o->q0; q < o->q1;) {
-            uint32_t s = (uint32_t)(q % OQ_N), k = (uint32_t)(o->q1 - q < OQ_N - s ? o->q1 - q : OQ_N - s); if (k > OQ_RB) k = OQ_RB;
-            memset(r, 0, 16 * (size_t)k);
-            VkResult e = OQ.get(V.dev, OQ.pool, s, k, 16 * (size_t)k, r, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);   // (no wait: VK_NOT_READY leaves the unavailable ones 0)
-            for (uint32_t i = 0; i < k; i++) if (e < 0 || !r[2 * i + 1]) { sum++; atomic_fetch_add_explicit(&g_oqs_unav, 1, memory_order_relaxed); } else sum += r[2 * i];
-            q += k;
+        uint64_t sum = o->v;   // (the draws that count 1)
+        for (uint64_t q = o->q0; q < o->q1; q++) {
+            if (q < b->c0 || q >= b->c1) {
+                uint64_t want = o->q1;
+                uint64_t max_hi = q + OQ_RB;
+                uint32_t s = (uint32_t)(q % OQ_N);
+                if (q + (OQ_N - s) < max_hi) max_hi = q + (OQ_N - s);
+                for (int j = idx + 1; j < n && want < max_hi; j++) {
+                    if (ops[j].kind != 5 && ops[j].kind != 6 && ops[j].kind != 9) break;
+                    if (ops[j].q1 <= ops[j].q0) continue;
+                    if (ops[j].q0 != want) break;
+                    want = ops[j].q1;
+                }
+                if (want > max_hi) want = max_hi;
+                uint32_t k = (uint32_t)(want - q);
+                memset(b->buf, 0, 16 * (size_t)k);
+                VkResult e = OQ.get(V.dev, OQ.pool, s, k, 16 * (size_t)k, b->buf, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+                b->c0 = q; b->c1 = want; b->get_err = (e < 0);
+            }
+            uint32_t off = (uint32_t)(q - b->c0);
+            if (b->get_err || !b->buf[2 * off + 1]) { sum++; atomic_fetch_add_explicit(&g_oqs_unav, 1, memory_order_relaxed); }
+            else sum += b->buf[2 * off];
         }
         if (o->mode) g_oq_acc = 0;
         g_oq_acc += sum;
@@ -300,10 +334,16 @@ static void oq_done(const pop *o, uint64_t ticks) {   // post_run, after the fen
             uint64_t rec[2] = {g_oq_acc, ticks}; memcpy((void *)(uintptr_t)o->addr, rec, sizeof rec);
         }
     }
-    if (o->q1 > o->q0) {   // given back, in order
-        for (uint64_t q = o->q0; q < o->q1;) { uint32_t s = (uint32_t)(q % OQ_N), k = (uint32_t)(o->q1 - q < OQ_N - s ? o->q1 - q : OQ_N - s); OQ.hreset(V.dev, OQ.pool, s, k); q += k; }
-        atomic_store_explicit(&g_oq_ready, o->q1 + OQ_N, memory_order_release);
+    if (o->q1 > o->q0) {   // coalesce contiguous reset ranges
+        if (b->r1 == b->r0) { b->r0 = o->q0; b->r1 = o->q1; }
+        else if (o->q0 == b->r1) { b->r1 = o->q1; }
+        else { oq_hreset_range(b->r0, b->r1); b->r0 = o->q0; b->r1 = o->q1; }
     }
+}
+static void oq_batch_flush(oq_batch_t *b) {
+    if (!b->locked) return;
+    if (b->r1 > b->r0) oq_hreset_range(b->r0, b->r1);
+    b->r0 = b->r1 = b->c0 = b->c1 = 0; b->locked = 0;
     pthread_mutex_unlock(&g_oq_mu);
 }
 static void oq_stats(char *b, size_t n, double frames) {   // every 300 frames with the replay statistics (no line while the game resets and reports none)
@@ -376,9 +416,11 @@ static void post_run(void *ops_, int n) {   // the completion thread, in submiss
             char one[160]; snprintf(one, sizeof one, " [%s %#llx %+.2f%s%s slot %d gpu-%.2f]", ops[i].type == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? "top" : "bot", (unsigned long long)ops[i].addr, ((double)ns - (double)nvn_timestamp_to_ns(ticks)) / 1e6, ops[i].v ? "" : " completion", "", ops[i].v ? (int)((ops[i].v - 1) / SEGQ) : -1, gms);
             if (shown < 4) { shown++; k += snprintf(b + k, sizeof b - (size_t)k, "%s", one); } snprintf(lb, sizeof lb, "%s", one); }
         if (nt && atomic_fetch_sub(&tslog, 1) > 0) VLOG("ts log: submission completes at %.2f ms, %d timestamp reports spanning %.2f ms (%s):%s ... last%s", fmod((double)g / 1e6, 100000.0), nt, (double)(last - first) / 1e6, g_sqp ? "segment" : "submission", b, lb); }
+    oq_batch_t oqb = {0};
     for (int i = 0, q = 0; i < n; i++) {
+        if (ops[i].kind == 5 || ops[i].kind == 6 || ops[i].kind == 9) { oq_batch_step(&oqb, ops, i, n, ticks); continue; }   // a counted samples-passed report or idle drain, queries given back (Occlusion queries)
+        if (oqb.locked) oq_batch_flush(&oqb);   // flush batched resets before any non-occlusion op (events/timestamps/spans)
         if (ops[i].kind == 4) { atomic_store(&g_rc_done, ops[i].addr); continue; }   // DM_VK_RC_LOG: this submission's reports up to here are written
-        if (ops[i].kind == 5 || ops[i].kind == 6 || ops[i].kind == 9) { oq_done(&ops[i], ticks); continue; }   // a counted samples-passed report or idle drain, queries given back (Occlusion queries)
         if (ops[i].kind == 7) { atomic_store(&g_cal_post[(ops[i].q0 - 1) % 8], now_ns()); continue; }   // this slot's submission had its completion processed now
         if (ops[i].kind == 8) { vka_tex_blwb_done(ops[i].addr); continue; }   // block-linear colour targets mirrored back into guest storage
         if (ops[i].kind == 3) {   // the frame's span to here (the adaptive GPU clock floor)
@@ -402,6 +444,7 @@ static void post_run(void *ops_, int n) {   // the completion thread, in submiss
             memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec);
         }
     }
+    oq_batch_flush(&oqb);
     free(ops);
 }
 
@@ -716,6 +759,7 @@ void vka_rp_sub_begin(void) {
     // GPU clock 615 -> 680 MHz; 64 draws was worse (39 fps), 100 and 250 a little worse than 150 (Peanuts Native 213133f, 2026-11-21)
     g_chunk_draws = VKA_ENV("DM_VK_CHUNK", 150);   // live: from the next submission
     g_chunk_pass = VKA_ENV("DM_VK_CHUNK_PASS", 600);   // live: from the next submission (600 reduces Adreno TBDR mid-pass GMEM store+load roundtrips)
+    if (g_oq == 1) OQ.precise = OQ.has_precise && VKA_ENV("DM_VK_OCCLUSION_PRECISE", 1);   // live: from the next submission (default 1 = precise)
     g_partlog = VKA_ENV("DM_VK_PARTLOG", 0);
     g_nx = 0; g_chunk_d0 = g_stat_draws;
     g_t_begin += now_ns() - tb0;
