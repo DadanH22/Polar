@@ -592,6 +592,14 @@ int main(int argc, char **argv) {
     assert(info(I_UsedMem) == DM_GAME_MEM_USED + 0xfec0000);
     g_mod[0].back_len = 0;
     assert(image_bytes() == 0x10000000);
+    // When mapped modules exceed DM_GAME_MEM_USED + big_bss_bytes(), UsedMemorySize and SetHeapSize agree on image_bytes().
+    g_nmod = 1;
+    g_mod[0] = (module_t){.size = 0x600000, .file_image_len = 0x400000, .patch_off = -0x200000};
+    assert(image_bytes() == 0x600000 && big_bss_bytes() == 0x200000);
+    assert(info(I_UsedMem) == 0x600000);
+    assert(!resize((DM_GAME_APP_POOL - info(I_UsedMem)) & ~0x1fffffull));
+    assert(resize(DM_GAME_APP_POOL - (DM_GAME_MEM_USED + big_bss_bytes())) == LIMIT);
+    assert(!resize(0));
     g_nmod = 0;
     free(g_alias_bits); free(g_alias_exposed); assert(!munmap(g_as, RESERVE));
     printf("memory SVCs passed (map limit=%d, host page=%d)\n", DM_GAME_MEM_MAP_LIMIT, memory_getpagesize());
