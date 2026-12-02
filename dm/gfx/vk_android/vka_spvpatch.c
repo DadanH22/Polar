@@ -2604,7 +2604,7 @@ uint32_t *vka_spv_vpool_ssbo(const uint32_t *w, size_t nw, uint32_t base, uint64
     int has_cap_i64 = 0, has_cap_psb = 0, has_ext_psb = 0;
     size_t last_cap = 5, mem_model_at = 0, first_fn = nw;
     uint32_t t_bool = 0, t_u32 = 0, t_u64 = 0, p_unif_u32 = 0, p_psb_u32 = 0;
-    uint32_t c_u32_0 = 0, c_u32_1 = 0, c_u32_2 = 0, c_u32_14 = 0, c_u32_3fff = 0, c_u64_32 = 0;
+    uint32_t c_u32_0 = 0, c_u32_1 = 0, c_u32_2 = 0, c_u32_10 = 0, c_u32_3ff = 0, c_u64_32 = 0;
 
     // Pass 1: inspect header, types, constants, masked SSBO variables, and validate all uses
     for (size_t i = 5; i < nw;) {
@@ -2641,8 +2641,8 @@ uint32_t *vka_spv_vpool_ssbo(const uint32_t *w, size_t nw, uint32_t base, uint64
                 if (v == 0) c_u32_0 = w[i + 2];
                 else if (v == 1) c_u32_1 = w[i + 2];
                 else if (v == 2) c_u32_2 = w[i + 2];
-                else if (v == 14) c_u32_14 = w[i + 2];
-                else if (v == 0x3FFFu) c_u32_3fff = w[i + 2];
+                else if (v == 10) c_u32_10 = w[i + 2];
+                else if (v == 0x3FFu) c_u32_3ff = w[i + 2];
             } else if (w[i + 1] == t_u64 && t_u64 && len >= 5 && w[i + 3] == 32 && w[i + 4] == 0) {
                 c_u64_32 = w[i + 2];
             }
@@ -2712,7 +2712,7 @@ uint32_t *vka_spv_vpool_ssbo(const uint32_t *w, size_t nw, uint32_t base, uint64
     // Allocate IDs for any missing types / constants
     uint32_t nb = bound;
     uint32_t mk_bool = 0, mk_u64 = 0, mk_p_unif = 0, mk_p_psb = 0;
-    uint32_t mk_c0 = 0, mk_c1 = 0, mk_c2 = 0, mk_c14 = 0, mk_c3fff = 0, mk_c64_32 = 0;
+    uint32_t mk_c0 = 0, mk_c1 = 0, mk_c2 = 0, mk_c10 = 0, mk_c3ff = 0, mk_c64_32 = 0;
     if (!t_bool) t_bool = mk_bool = nb++;
     if (!t_u64) t_u64 = mk_u64 = nb++;
     if (!p_unif_u32) p_unif_u32 = mk_p_unif = nb++;
@@ -2720,8 +2720,8 @@ uint32_t *vka_spv_vpool_ssbo(const uint32_t *w, size_t nw, uint32_t base, uint64
     if (!c_u32_0) c_u32_0 = mk_c0 = nb++;
     if (!c_u32_1) c_u32_1 = mk_c1 = nb++;
     if (!c_u32_2) c_u32_2 = mk_c2 = nb++;
-    if (!c_u32_14) c_u32_14 = mk_c14 = nb++;
-    if (!c_u32_3fff) c_u32_3fff = mk_c3fff = nb++;
+    if (!c_u32_10) c_u32_10 = mk_c10 = nb++;
+    if (!c_u32_3ff) c_u32_3ff = mk_c3ff = nb++;
     if (!c_u64_32) c_u64_32 = mk_c64_32 = nb++;
 
     // Pass 2: emit rewritten SPIR-V
@@ -2750,8 +2750,8 @@ uint32_t *vka_spv_vpool_ssbo(const uint32_t *w, size_t nw, uint32_t base, uint64
             if (mk_c0) { uint32_t x[4] = {4u << 16 | OpConst, t_u32, mk_c0, 0}; if (!put_n(&o, x, 4)) goto oom; }
             if (mk_c1) { uint32_t x[4] = {4u << 16 | OpConst, t_u32, mk_c1, 1}; if (!put_n(&o, x, 4)) goto oom; }
             if (mk_c2) { uint32_t x[4] = {4u << 16 | OpConst, t_u32, mk_c2, 2}; if (!put_n(&o, x, 4)) goto oom; }
-            if (mk_c14) { uint32_t x[4] = {4u << 16 | OpConst, t_u32, mk_c14, 14}; if (!put_n(&o, x, 4)) goto oom; }
-            if (mk_c3fff) { uint32_t x[4] = {4u << 16 | OpConst, t_u32, mk_c3fff, 0x3FFFu}; if (!put_n(&o, x, 4)) goto oom; }
+            if (mk_c10) { uint32_t x[4] = {4u << 16 | OpConst, t_u32, mk_c10, 10}; if (!put_n(&o, x, 4)) goto oom; }
+            if (mk_c3ff) { uint32_t x[4] = {4u << 16 | OpConst, t_u32, mk_c3ff, 0x3FFu}; if (!put_n(&o, x, 4)) goto oom; }
             if (mk_c64_32) { uint32_t x[5] = {5u << 16 | OpConst, t_u64, mk_c64_32, 32, 0}; if (!put_n(&o, x, 5)) goto oom; }
         }
         if (i == mem_model_at) {
@@ -2767,23 +2767,18 @@ uint32_t *vka_spv_vpool_ssbo(const uint32_t *w, size_t nw, uint32_t base, uint64
                 uint32_t bc[4] = {4u << 16 | OpBitcast, t_u32, uidx, idx_id};
                 if (!put_n(&o, bc, 4)) goto oom;
             }
-            uint32_t pbias = nb++, bias = nb++, bidx = nb++;
-            uint32_t raw_pg = nb++, arr_len = nb++, n_ent = nb++, last_ent = nb++, raw_ent = nb++, in_rng = nb++, ent = nb++;
+            uint32_t raw_pg = nb++, arr_len = nb++, n_ent = nb++, last_ent = nb++, in_rng = nb++, pg = nb++;
             uint32_t w0 = nb++, w1 = nb++, p0 = nb++, p1 = nb++, lo = nb++, hi = nb++;
             uint32_t lo64 = nb++, hi64 = nb++, hi_sh = nb++, base_bda = nb++;
             uint32_t in_pg = nb++, boff = nb++, off64 = nb++, addr64 = nb++;
             uint32_t seq[] = {
-                6u << 16 | OpAccessChain, p_unif_u32, pbias,    var_id,   c_u32_0,  c_u32_0,
-                4u << 16 | OpLoad,       t_u32,      bias,     pbias,
-                5u << 16 | OpIAdd_,      t_u32,      bidx,     uidx,     bias,
-                5u << 16 | OpShrL,       t_u32,      raw_pg,   bidx,     c_u32_14,
+                5u << 16 | OpShrL,       t_u32,      raw_pg,   uidx,     c_u32_10,
                 5u << 16 | OpArrLen,     t_u32,      arr_len,  var_id,   0,
                 5u << 16 | OpShrL,       t_u32,      n_ent,    arr_len,  c_u32_1,
                 5u << 16 | OpISub_,      t_u32,      last_ent, n_ent,    c_u32_1,
-                5u << 16 | OpIAdd_,      t_u32,      raw_ent,  raw_pg,   c_u32_1,
-                5u << 16 | OpULt,        t_bool,     in_rng,   raw_ent,  last_ent,
-                6u << 16 | OpSelect_,    t_u32,      ent,      in_rng,   raw_ent,  last_ent,
-                5u << 16 | OpShl,        t_u32,      w0,       ent,      c_u32_1,
+                5u << 16 | OpULt,        t_bool,     in_rng,   raw_pg,   last_ent,
+                6u << 16 | OpSelect_,    t_u32,      pg,       in_rng,   raw_pg,   last_ent,
+                5u << 16 | OpShl,        t_u32,      w0,       pg,       c_u32_1,
                 5u << 16 | OpIAdd_,      t_u32,      w1,       w0,       c_u32_1,
                 6u << 16 | OpAccessChain, p_unif_u32, p0,      var_id,   c_u32_0,  w0,
                 4u << 16 | OpLoad,       t_u32,      lo,       p0,
@@ -2793,7 +2788,7 @@ uint32_t *vka_spv_vpool_ssbo(const uint32_t *w, size_t nw, uint32_t base, uint64
                 4u << 16 | OpUConv,      t_u64,      hi64,     hi,
                 5u << 16 | OpShl,        t_u64,      hi_sh,    hi64,     c_u64_32,
                 5u << 16 | OpBitOr,      t_u64,      base_bda, lo64,     hi_sh,
-                5u << 16 | OpBitAnd,     t_u32,      in_pg,    bidx,     c_u32_3fff,
+                5u << 16 | OpBitAnd,     t_u32,      in_pg,    uidx,     c_u32_3ff,
                 5u << 16 | OpShl,        t_u32,      boff,     in_pg,    c_u32_2,
                 4u << 16 | OpUConv,      t_u64,      off64,    boff,
                 5u << 16 | OpIAdd_,      t_u64,      addr64,   base_bda, off64,

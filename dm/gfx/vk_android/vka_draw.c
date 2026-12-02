@@ -274,7 +274,7 @@ static int vpool_ib_get(uint64_t addr, VkBuffer *buf, VkDeviceSize *off) {
 // When an SSBO in a sparse virtual pool is truncated (run < req) or starts in an unmapped hole (run == 0 with mapped
 // pages later in its range), we bind a tiny 64 KiB-page uint64_t VkDeviceAddress table (plus trailing 64 KiB zero-sink
 // sentinel) in the exact same SSBO slot, and vka_spv_vpool_ssbo() rewrites shader accesses to go through it via BDA.
-enum { NVPT = 64, VPT_MAX_PAGES = 16384 };   // up to 16384 * 64 KiB = 1 GiB per SSBO (128 KiB page table max)
+enum { NVPT = 64, VPT_MAX_PAGES = 131072 };   // up to 131072 * 4 KiB = 512 MiB per SSBO (1 MiB page table max)
 typedef struct { uint64_t addr, size, gen; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize range; } vpt_ent;
 static vpt_ent g_vpt[NVPT];
 static int g_nvpt;
@@ -295,9 +295,9 @@ static int vpool_pt_get(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi
     uint64_t sink = vka_mem_sink();
     if (!sink) return 0;
     uint64_t eff_sz = size ? size : (64ull << 20);
-    uint64_t np64 = ((addr & 0xFFFFull) + eff_sz + 0xFFFFull) >> 16;
+    uint64_t np64 = (eff_sz + 0xFFFull) >> 12;
     if (np64 > VPT_MAX_PAGES) np64 = VPT_MAX_PAGES;
-    VkDeviceSize need = (VkDeviceSize)(np64 + 2) * 8u;
+    VkDeviceSize need = (VkDeviceSize)(np64 + 1) * 8u;
     uint64_t gen = vka_mem_gen();
     int idx = -1;
     for (int i = 0; i < g_nvpt; i++) if (g_vpt[i].addr == addr && g_vpt[i].size == eff_sz) { idx = i; break; }
@@ -326,7 +326,7 @@ static int vpool_pt_get(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi
         VRED_ONCE("vpool SSBO page table at %#llx (%llu bytes): allocation failed (%d)", (unsigned long long)addr, (unsigned long long)need, r);
         return 0;
     }
-    uint32_t nent = vka_vmap_fill_pt(addr, eff_sz, sink, (uint64_t *)mp, (uint32_t)(np64 + 2));
+    uint32_t nent = vka_vmap_fill_pt(addr, eff_sz, sink, (uint64_t *)mp, (uint32_t)(np64 + 1));
     vk.vkUnmapMemory(V.dev, nm);
     if (!nent) { vk.vkDestroyBuffer(V.dev, nb, NULL); vk.vkFreeMemory(V.dev, nm, NULL); return 0; }
     if (e->buf) ibm_retire(e->buf, e->mem);
@@ -2893,6 +2893,13 @@ static int skip_fs(uint64_t fs) {
     for (int i = 0; i < nk; i++) if (keys[i] == fs) return 1;
     return 0;
 }
+static int skip_vs(uint64_t vs) {
+    static uint32_t gen = ~0u; static uint64_t keys[8]; static int nk;
+    uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_relaxed);
+    if (g != gen) { gen = g; nk = 0; const char *e = getenv("DM_VK_SKIP_VS"); while (e && *e && nk < 8) { char *end; uint64_t k = strtoull(e, &end, 16); if (end == e) break; keys[nk++] = k; e = *end ? end + 1 : end; } }
+    for (int i = 0; i < nk; i++) if (keys[i] == vs) return 1;
+    return 0;
+}
 // DM_VK_DEPTHOVR=<fs key prefix>[,…] (live, diagnostic): compare depth with ALWAYS for these fragment shaders, the Vulkan replay's counterpart of nvn_mtl.m's
 // DM_NVN_DEPTHOVR. With a shader forced to write a known colour it tells a depth rejection from nothing rasterising. A prefix is 1-16 hex digits.
 static int depth_override_hit(uint64_t fs) {
@@ -3394,6 +3401,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     }
     if (expand && ind) SKIP("an indirect draw of quads or a line loop is not on Vulkan yet: skipped");
     if (!mesh && sh[1] && skip_fs(sh[1]->key)) { g_skipped++; return; }
+    if (!mesh && sh[0] && skip_vs(sh[0]->key)) { g_skipped++; return; }
     if (bisect_drop(sh)) { g_skipped++; return; }
     if (!mesh && g_shader_stats) {
         int slot = ss_slot(sh[0]->key, sh[1] ? sh[1]->key : 1, sh[2] ? sh[2]->key : 0); g_ss_last = slot;
