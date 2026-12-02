@@ -794,9 +794,9 @@ void vka_rp_end(void) {
     vka_xp_ts(g_cb, 1);
     bcrt_flush();        // block-compressed targets drawn through shadows: their blocks back (bcrt_attach)
     msrt_flush();        // MSAA colour shadows for mixed-sample passes without the extension: resolved back (msrt_upgrade)
-    for (int i = 0; i < R.nci; i++)   // uncompressed 8/16 B/texel colour targets aliased by BC textures: sync written blocks
+    for (int i = 0; i < R.nci; i++)   // uncompressed 8/16 B/texel colour targets aliased by BC textures: mark dirty for coalesced flush on read
         if (R.cim[i]->bc_has_alias)
-            vka_tex_img_bc_sync(R.cim[i], R.cim[i]->base + R.clv[i], R.cl0[i], R.cln[i], g_cb);
+            vka_tex_img_bc_mark(R.cim[i], R.cim[i]->base + R.clv[i], R.cl0[i], R.cln[i], 0, 0, 0, 0);
     if (UB.n) g_ub_gen++;
     ub_flush();          // inline uniform updates deferred during the pass: copied into placed guest RAM
     R.on = 0; vka_tex_feedback(NULL, NULL, 0);
@@ -1977,7 +1977,10 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
                     if (!v && !V.null_desc) v = placeholder(r[i].dim, storage);
                     if (!v && !V.null_desc) { VRED_ONCE("an unbound image of shape %#x and no null descriptors: the draw is skipped", r[i].dim); g_skip_dev[VKS_FEATURE]++; return 0; }
                     tid = 0;
-                } else if (tid) v = vka_tex_id_view_samp_rec(tid, r[i].sid, g_cb, r[i].dim, wbf_view_of_binding(storage, r[i].flags, DMSH_VK_BF_RW), &lay);   // (a shader image only read: not a GPU write)
+                } else if (tid) {
+                    v = vka_tex_id_view_samp_rec(tid, r[i].sid, g_cb, r[i].dim, wbf_view_of_binding(storage, r[i].flags, DMSH_VK_BF_RW), &lay);   // (a shader image only read: not a GPU write)
+                    if (storage && (r[i].flags & DMSH_VK_BF_RW)) vka_tex_id_bc_mark(tid);
+                }
                 if (g_class_log && tid && v) class_note(sh, st, &r[i], tid, storage);
                 if (tid && g_tex_peek_on) tex_peek(sh->key, st, &r[i], v, storage);
                 // A 2D texture in a 3D or cube slot, or a 3D texture sitting in an unrelated c2 slot scanned by a TEX_C2A cube array:
@@ -2401,7 +2404,7 @@ static int make_images(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], in
                 mi_gens_ok = 1;
             }
             if (g_wk_hit[st] && g_wk_prev[st].mi_ok && g_wk_prev[st].mi_tgen == mi_tgen_now &&
-                g_wk_prev[st].mi_twgen == mi_twgen_now && g_wk_prev[st].mi_fr == mi_fr_now) {
+                g_wk_prev[st].mi_twgen == mi_twgen_now && g_wk_prev[st].mi_fr == mi_fr_now && !vka_tex_bc_dirty_any()) {
                 skip_loop = 1;
             }
         }
@@ -2416,6 +2419,9 @@ static int make_images(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], in
                 } else if (x->what == VKA_R_TEX && vka_tbuf_pending(x->tid, x->dim)) {   // a buffer texture read as an image: its copy (vka_tbuf.c), outside the pass
                     any = 1; if (dry) return 1;
                     vka_tbuf_refresh(x->tid, x->dim, g_cb);
+                } else if (x->what == VKA_R_TEX && vka_tex_id_bc_pending(x->tid)) {   // aliased BC texture: flush coalesced block writes outside the pass
+                    any = 1; if (dry) return 1;
+                    vka_tex_id_bc_flush(x->tid, g_cb);
                 }
             }
             if (dry && g_wk_prev[st].valid && !g_wk.has_write[st] && mi_gens_ok) {
@@ -4359,8 +4365,14 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         }
       } }
   ndsr_net:
-    for (int i = 0; i < g_wk.n[5]; i++) if (g_wk.r[5][i].what == VKA_R_TEX && g_wk.r[5][i].tid && vka_tbuf_pending(g_wk.r[5][i].tid, g_wk.r[5][i].dim))
-        vka_tbuf_refresh(g_wk.r[5][i].tid, g_wk.r[5][i].dim, g_cb);   // buffer textures read as images: their copies (vka_tbuf.c; no pass is open)
+    for (int i = 0; i < g_wk.n[5]; i++) {
+        if (g_wk.r[5][i].what == VKA_R_TEX && g_wk.r[5][i].tid) {
+            if (vka_tbuf_pending(g_wk.r[5][i].tid, g_wk.r[5][i].dim))
+                vka_tbuf_refresh(g_wk.r[5][i].tid, g_wk.r[5][i].dim, g_cb);   // buffer textures read as images: their copies (vka_tbuf.c; no pass is open)
+            else if (vka_tex_id_bc_pending(g_wk.r[5][i].tid))
+                vka_tex_id_bc_flush(g_wk.r[5][i].tid, g_cb);                 // aliased BC texture: flush coalesced block writes (no pass is open)
+        }
+    }
     if (!bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0)) { g_skipped++; return; }
     if (V.fb_loop) vka_tex_fb_loop_take();
     if (dp->ind && c0.buf) {   // the group counts the GPU wrote, into c0's dispatch words before the dispatch reads them (nvn_mtl.m g_c0_dim_buf); NVN2 reads them at c0 + 4 too
@@ -4393,9 +4405,6 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         else vk.vkCmdDispatch(g_cb, (uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z);
     }
     disp_count(sh[5]->key, dp->caller, dp->ind ? 0 : (uint64_t)(dp->x > 0 ? dp->x : 0) * (uint64_t)(dp->y > 0 ? dp->y : 0) * (uint64_t)(dp->z > 0 ? dp->z : 0));
-    for (int i = 0; i < g_wk.n[5]; i++)
-        if (g_wk.r[5][i].desc == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && (g_wk.r[5][i].flags & DMSH_VK_BF_RW) && g_wk.r[5][i].tid)
-            vka_tex_id_bc_sync(g_wk.r[5][i].tid, g_cb);
     if (sb || vka_nan_on() || VKA_ENV("DM_VK_DISPATCH_ORDER", 0)) vka_barrier(g_cb);   // (a spill: frees the shared memory spill buffer for the next dispatch)
     else {   // "Dispatch order": recorded before the next GPU work that is not a dispatch, unless a barrier comes first
         VkCommandBuffer was = atomic_exchange(&vka_disp_pend, g_cb);

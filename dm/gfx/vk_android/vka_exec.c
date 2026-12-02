@@ -1043,7 +1043,7 @@ void vka_clear_outside(const vka_pclear *c) {
         else clear_rect(im, im->f.vk, c->asp, c->lv, c->l0, c->nl, c->rc, &val);
     }
     vka_barrier(g_cb);
-    if (c->ci >= 0 && im->bc_has_alias) vka_tex_img_bc_sync(im, im->base + c->lv, c->l0, c->nl, g_cb);
+    if (c->ci >= 0 && im->bc_has_alias) vka_tex_img_bc_mark(im, im->base + c->lv, c->l0, c->nl, 0, 0, 0, 0);
 }
 static void clear_color(const p_clear_color *c) {
     vka_rp_prep_clear(&S.rt, S.has_rt);
@@ -1187,6 +1187,7 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     vka_img *im = vka_tex_get(c->tex, g_cb);
     if (!im) return;
     if (to_tex) vka_tex_own(im, g_cb);
+    else if (vka_tex_bc_dirty_any() && im->f.bw == 4 && im->f.bh == 4) vka_tex_img_bc_flush(im, g_cb);
     VkImageAspectFlags asp = copy_aspect(im, to_tex ? "buffer → texture copy" : "texture → buffer copy"); if (!asp) return;
     if (im->samples > 1) { VRED_ONCE("buffer copy of a multisampled texture"); return; }
     vka_fmt vf;
@@ -1295,8 +1296,8 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     g_stat_ops++;
     vka_barrier(g_cb);
     if (to_tex && im->bc_has_alias)
-        vka_tex_img_bc_sync_rect(im, lv_tex, is3d ? (uint32_t)c->r.zoffset : l0 + (uint32_t)c->r.zoffset, (uint32_t)nz,
-                                 (uint32_t)c->r.xoffset, (uint32_t)c->r.yoffset, (uint32_t)c->r.width, (uint32_t)c->r.height, g_cb);
+        vka_tex_img_bc_mark(im, lv_tex, is3d ? (uint32_t)c->r.zoffset : l0 + (uint32_t)c->r.zoffset, (uint32_t)nz,
+                            (uint32_t)c->r.xoffset, (uint32_t)c->r.yoffset, (uint32_t)c->r.width, (uint32_t)c->r.height);
 }
 // A scaled or mirrored depth copy into a format the driver has no blit destination for (vka_t2tpath.h T2T_DEPTH_DRAW): per layer, a full-viewport triangle over the destination
 // rectangle (the present's rot.vert, its texture coordinates an affine map onto the source rectangle, so a mirror is a negative scale) whose fragment shader samples the source
@@ -1380,6 +1381,7 @@ static void copy_t2t(const p_copy_t2t *c) {
     if (!c->src || !c->dst) return;
     vka_img *s = vka_tex_get(c->src, g_cb), *d = vka_tex_get(c->dst, g_cb);
     if (!s || !d) return;
+    if (vka_tex_bc_dirty_any() && s->f.bw == 4 && s->f.bh == 4) vka_tex_img_bc_flush(s, g_cb);
     vka_tex_own(d, g_cb);
     unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
     unsigned sl_tex = sl, dl_tex = dl;
@@ -1426,8 +1428,8 @@ static void copy_t2t(const p_copy_t2t *c) {
     g_stat_ops++;
     vka_barrier(g_cb);
     if (d->bc_has_alias)
-        vka_tex_img_bc_sync_rect(d, dl_tex, d3 ? (uint32_t)c->dr.zoffset : dz0 + (uint32_t)c->dr.zoffset, (uint32_t)nz,
-                                 (uint32_t)c->dr.xoffset, (uint32_t)c->dr.yoffset, (uint32_t)c->dr.width, (uint32_t)c->dr.height, g_cb);
+        vka_tex_img_bc_mark(d, dl_tex, d3 ? (uint32_t)c->dr.zoffset : dz0 + (uint32_t)c->dr.zoffset, (uint32_t)nz,
+                            (uint32_t)c->dr.xoffset, (uint32_t)c->dr.yoffset, (uint32_t)c->dr.width, (uint32_t)c->dr.height);
 }
 
 // NVN2's DLSS (OP_DLSS, hle_nvn.c "NVN2's DLSS"): the network has no Vulkan counterpart, so the replay writes the output texture itself, so the game's post chain reads a

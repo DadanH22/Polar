@@ -248,8 +248,10 @@ static int cpuw_take(uint64_t s, int add) {   // add: insert; else: remove and s
     return vksm_del(&g_cpuw, s);
 }
 
+static _Atomic int g_bc_dirty_n;   // live uncompressed block-storage images with pending deferred BC alias flushes
 static void img_destroy(void *arg) {
     vka_img *im = arg;
+    if (im->bc_dirty) { im->bc_dirty = 0; atomic_fetch_sub_explicit(&g_bc_dirty_n, 1, memory_order_relaxed); }
     if (im->par) {   // a level child: its views only (the image and its memory are its parent's)
         for (view_ent *v = im->views, *n; v; v = n) { n = v->next; vk.vkDestroyImageView(V.dev, v->v, NULL); free(v); }
         free(im->snap); free(im); return; }
@@ -3814,65 +3816,47 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     }
     return vw;
 }
-void vka_tex_img_bc_sync_rect(vka_img *s, uint32_t lv0, uint32_t l0, uint32_t nl, uint32_t sx, uint32_t sy, uint32_t cw, uint32_t ch, VkCommandBuffer cb) {
-    if (!cb || !s || !VKA_ENV("DM_VK_BC_ALIAS", 1)) return;
-    // Fast-path lock-free early-out: skip unless a BC alias exists (or s itself is a BC image with a storage alias).
+int vka_tex_bc_dirty_any(void) {
+    return atomic_load_explicit(&g_bc_dirty_n, memory_order_relaxed) > 0;
+}
+static void bc_mark_locked(vka_img *blocks, uint32_t lv0, uint32_t l0, uint32_t nl, uint32_t sx, uint32_t sy, uint32_t cw, uint32_t ch) {
+    if (!blocks || blocks->par || !blocks->mem || blocks->is_video || blocks->samples != 1 || blocks->f.kind > 2 || blocks->f.bw != 1 || blocks->f.bh != 1
+        || (blocks->f.bpb != 8 && blocks->f.bpb != 16) || !(blocks->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || img_pool_dead(blocks))
+        return;
+    uint32_t lvbit = lv0 < 31 ? (1u << lv0) : (1u << 31);
+    uint32_t l1 = nl ? l0 + nl : 0;
+    if (!blocks->bc_dirty) {
+        blocks->bc_dirty = 1;
+        blocks->bc_dlv_mask = lvbit;
+        blocks->bc_dl0 = l0; blocks->bc_dl1 = l1;
+        if (cw && ch) { blocks->bc_dx0 = sx; blocks->bc_dy0 = sy; blocks->bc_dx1 = sx + cw; blocks->bc_dy1 = sy + ch; }
+        else { blocks->bc_dx0 = blocks->bc_dy0 = blocks->bc_dx1 = blocks->bc_dy1 = 0; }
+        atomic_fetch_add_explicit(&g_bc_dirty_n, 1, memory_order_release);
+    } else {
+        uint32_t prev_mask = blocks->bc_dlv_mask;
+        blocks->bc_dlv_mask |= lvbit;
+        if (!l1 || !blocks->bc_dl1) { blocks->bc_dl0 = 0; blocks->bc_dl1 = 0; }
+        else { if (l0 < blocks->bc_dl0) blocks->bc_dl0 = l0; if (l1 > blocks->bc_dl1) blocks->bc_dl1 = l1; }
+        if (cw && ch && blocks->bc_dx1 && blocks->bc_dlv_mask == prev_mask) {
+            if (sx < blocks->bc_dx0) blocks->bc_dx0 = sx;
+            if (sy < blocks->bc_dy0) blocks->bc_dy0 = sy;
+            if (sx + cw > blocks->bc_dx1) blocks->bc_dx1 = sx + cw;
+            if (sy + ch > blocks->bc_dy1) blocks->bc_dy1 = sy + ch;
+        } else {
+            blocks->bc_dx0 = blocks->bc_dy0 = blocks->bc_dx1 = blocks->bc_dy1 = 0;
+        }
+    }
+}
+void vka_tex_img_bc_mark(vka_img *s, uint32_t lv0, uint32_t l0, uint32_t nl, uint32_t sx, uint32_t sy, uint32_t cw, uint32_t ch) {
+    if (!s || !VKA_ENV("DM_VK_BC_ALIAS", 1)) return;
     if (!s->bc_alias && !s->bc_has_alias) return;
     pthread_mutex_lock(&g_tmu);
     vka_img *blocks = s->bc_alias ? s->bc_alias : s;
-    if (!blocks || blocks->par || !blocks->mem || blocks->is_video || blocks->samples != 1 || blocks->f.kind > 2 || blocks->f.bw != 1 || blocks->f.bh != 1
-        || (blocks->f.bpb != 8 && blocks->f.bpb != 16) || !(blocks->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || img_pool_dead(blocks)) {
-        pthread_mutex_unlock(&g_tmu);
-        return;
-    }
-    vka_img *dsts[16]; int ndst = 0, lk;
-    for (vka_img *o = live_first(blocks->mem, &lk); o && ndst < 16; o = live_next(o, blocks->mem, &lk)) {
-        if (!bc_alias_match_img(blocks, o)) continue;
-        o->refs++; o->holds++;
-        dsts[ndst++] = o;
-    }
-    if (!ndst) {
-        if (!s->bc_alias) s->bc_has_alias = 0;   // all aliased BC images were evicted: re-enable fast-path skip until one is created
-        pthread_mutex_unlock(&g_tmu);
-        return;
-    }
-    blocks->refs++; blocks->holds++;
+    bc_mark_locked(blocks, lv0, l0, nl, sx, sy, cw, ch);
     pthread_mutex_unlock(&g_tmu);
-
-    vka_barrier(cb);
-    int any_copied = 0;
-    for (int k = 0; k < ndst; k++) {
-        vka_img *d = dsts[k];
-        vka_tex_own(d, cb);
-        int copied = bc_copy_levels_rect(blocks, d, cb, lv0, 1, l0, nl, sx, sy, cw, ch);
-        if (copied > 0) {
-            any_copied = 1;
-            vka_img_written(d);
-            pthread_mutex_lock(&g_tmu);
-            if (d->vtrack && lv0 < d->vmin) {
-                d->vmin = lv0;
-                redirty_ids(d);
-                atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release);
-            }
-            uint64_t fnow = vka_fence_last();
-            if (blocks->last_fence < fnow) blocks->last_fence = fnow;
-            pthread_mutex_unlock(&g_tmu);
-            static _Atomic int nbc;
-            if (atomic_fetch_add(&nbc, 1) < 16)
-                VLOG("BC alias sync: storage serial %llu (%ux%u fmt %#x lv %u rect %u,%u+%ux%u) -> BC serial %llu (%ux%u fmt %#x)",
-                     (unsigned long long)blocks->serial, blocks->w, blocks->h, blocks->d.format, lv0, sx, sy, cw, ch,
-                     (unsigned long long)d->serial, d->w, d->h, d->d.format);
-        }
-    }
-    if (any_copied) vka_barrier(cb);
-    for (int k = 0; k < ndst; k++) vka_tex_drop(dsts[k]);
-    vka_tex_drop(blocks);
 }
-void vka_tex_img_bc_sync(vka_img *s, uint32_t lv0, uint32_t l0, uint32_t nl, VkCommandBuffer cb) {
-    vka_tex_img_bc_sync_rect(s, lv0, l0, nl, 0, 0, 0, 0, cb);
-}
-void vka_tex_id_bc_sync(int id, VkCommandBuffer cb) {
-    if (!cb || id <= 0 || !VKA_ENV("DM_VK_BC_ALIAS", 1)) return;
+void vka_tex_id_bc_mark(int id) {
+    if (id <= 0 || !VKA_ENV("DM_VK_BC_ALIAS", 1)) return;
     pthread_mutex_lock(&g_tmu);
     if (id <= 0 || id >= (int)TREG_ID_LIMIT) { pthread_mutex_unlock(&g_tmu); return; }
     treg_ent *ep = treg_ptr(id); if (!ep || !ep->t.serial) { pthread_mutex_unlock(&g_tmu); return; }
@@ -3886,10 +3870,138 @@ void vka_tex_id_bc_sync(int id, VkCommandBuffer cb) {
     uint32_t dmax = is3d ? ((s->d.depth >> lv0) ? (s->d.depth >> lv0) : 1) : s->layers;
     uint32_t l0 = v && v->set_layers ? v->min_layer : 0;
     uint32_t nl = v && v->set_layers && v->nlayers ? v->nlayers : (l0 < dmax ? dmax - l0 : 1);
-    s->refs++; s->holds++;
+    vka_img *blocks = s->bc_alias ? s->bc_alias : s;
+    bc_mark_locked(blocks, lv0, l0, nl, 0, 0, 0, 0);
     pthread_mutex_unlock(&g_tmu);
-    vka_tex_img_bc_sync(s, lv0, l0, nl, cb);
-    vka_tex_drop(s);
+}
+int vka_tex_id_bc_pending(int id) {
+    if (id <= 0 || !vka_tex_bc_dirty_any()) return 0;
+    pthread_mutex_lock(&g_tmu);
+    int pend = 0;
+    if (id > 0 && id < (int)TREG_ID_LIMIT) {
+        treg_ent *ep = treg_ptr(id);
+        smap_ent *se = ep && ep->t.serial ? map_get(ep->t.serial) : NULL;
+        vka_img *d = se ? se->im : NULL;
+        if (d && !d->par && d->mem && d->f.bw == 4 && d->f.bh == 4 && (d->f.bpb == 8 || d->f.bpb == 16)) {
+            if (d->bc_alias && d->bc_alias->bc_dirty) pend = 1;
+            else {
+                int lk;
+                for (vka_img *o = live_first(d->mem, &lk); o; o = live_next(o, d->mem, &lk)) {
+                    if (o->bc_dirty && bc_alias_match_img(o, d)) { pend = 1; break; }
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_tmu);
+    return pend;
+}
+static void bc_flush_blocks(vka_img *blocks, VkCommandBuffer cb) {
+    pthread_mutex_lock(&g_tmu);
+    if (!blocks || !blocks->bc_dirty) { pthread_mutex_unlock(&g_tmu); return; }
+    uint32_t dlv_mask = blocks->bc_dlv_mask, dl0 = blocks->bc_dl0, dl1 = blocks->bc_dl1;
+    uint32_t dx0 = blocks->bc_dx0, dy0 = blocks->bc_dy0, dx1 = blocks->bc_dx1, dy1 = blocks->bc_dy1;
+    blocks->bc_dirty = 0;
+    blocks->bc_dlv_mask = 0; blocks->bc_dl0 = blocks->bc_dl1 = 0;
+    blocks->bc_dx0 = blocks->bc_dy0 = blocks->bc_dx1 = blocks->bc_dy1 = 0;
+    atomic_fetch_sub_explicit(&g_bc_dirty_n, 1, memory_order_release);
+    if (blocks->par || !blocks->mem || blocks->is_video || blocks->samples != 1 || blocks->f.kind > 2 || blocks->f.bw != 1 || blocks->f.bh != 1
+        || (blocks->f.bpb != 8 && blocks->f.bpb != 16) || !(blocks->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || img_pool_dead(blocks)) {
+        pthread_mutex_unlock(&g_tmu);
+        return;
+    }
+    vka_img *dsts[16]; int ndst = 0, lk;
+    for (vka_img *o = live_first(blocks->mem, &lk); o && ndst < 16; o = live_next(o, blocks->mem, &lk)) {
+        if (!bc_alias_match_img(blocks, o)) continue;
+        o->refs++; o->holds++;
+        dsts[ndst++] = o;
+    }
+    if (!ndst) {
+        blocks->bc_has_alias = 0;
+        pthread_mutex_unlock(&g_tmu);
+        return;
+    }
+    blocks->refs++; blocks->holds++;
+    pthread_mutex_unlock(&g_tmu);
+
+    uint32_t sx = dx1 > dx0 ? dx0 : 0, sy = dy1 > dy0 ? dy0 : 0;
+    uint32_t cw = dx1 > dx0 ? (dx1 - dx0) : 0, ch = dy1 > dy0 ? (dy1 - dy0) : 0;
+    uint32_t nl = dl1 > dl0 ? (dl1 - dl0) : 0;
+    vka_barrier(cb);
+    int any_copied = 0;
+    for (int k = 0; k < ndst; k++) {
+        vka_img *d = dsts[k];
+        vka_tex_own(d, cb);
+        int copied = 0; uint32_t min_lv = UINT32_MAX;
+        if (dlv_mask & (1u << 31)) {
+            copied = bc_copy_levels_rect(blocks, d, cb, blocks->base, blocks->levels, dl0, nl, sx, sy, cw, ch);
+            min_lv = blocks->base;
+        } else {
+            for (uint32_t lv = 0; lv < 31; lv++) {
+                if (!(dlv_mask & (1u << lv))) continue;
+                int c = bc_copy_levels_rect(blocks, d, cb, lv, 1, dl0, nl, sx, sy, cw, ch);
+                if (c > 0) { copied += c; if (lv < min_lv) min_lv = lv; }
+            }
+        }
+        if (copied > 0) {
+            any_copied = 1;
+            vka_img_written(d);
+            pthread_mutex_lock(&g_tmu);
+            if (d->vtrack && min_lv < d->vmin) {
+                d->vmin = min_lv;
+                redirty_ids(d);
+                atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release);
+            }
+            uint64_t fnow = vka_fence_last();
+            if (blocks->last_fence < fnow) blocks->last_fence = fnow;
+            pthread_mutex_unlock(&g_tmu);
+            static _Atomic int nbc;
+            if (atomic_fetch_add(&nbc, 1) < 16)
+                VLOG("BC alias flush: storage serial %llu (%ux%u fmt %#x lvmask %#x rect %u,%u+%ux%u) -> BC serial %llu (%ux%u fmt %#x)",
+                     (unsigned long long)blocks->serial, blocks->w, blocks->h, blocks->d.format, dlv_mask, sx, sy, cw, ch,
+                     (unsigned long long)d->serial, d->w, d->h, d->d.format);
+        }
+    }
+    if (any_copied) vka_barrier(cb);
+    for (int k = 0; k < ndst; k++) vka_tex_drop(dsts[k]);
+    vka_tex_drop(blocks);
+}
+void vka_tex_img_bc_flush(vka_img *d, VkCommandBuffer cb) {
+    if (!cb || !d || !vka_tex_bc_dirty_any()) return;
+    if (d->par || !d->mem || d->f.bw != 4 || d->f.bh != 4 || (d->f.bpb != 8 && d->f.bpb != 16)) return;
+    vka_img *srcs[8]; int nsrc = 0;
+    pthread_mutex_lock(&g_tmu);
+    if (d->bc_alias && d->bc_alias->bc_dirty) {
+        d->bc_alias->refs++; d->bc_alias->holds++;
+        srcs[nsrc++] = d->bc_alias;
+    }
+    int lk;
+    for (vka_img *o = live_first(d->mem, &lk); o && nsrc < 8; o = live_next(o, d->mem, &lk)) {
+        if (o->bc_dirty && bc_alias_match_img(o, d)) {
+            o->refs++; o->holds++;
+            srcs[nsrc++] = o;
+        }
+    }
+    pthread_mutex_unlock(&g_tmu);
+    for (int k = 0; k < nsrc; k++) {
+        bc_flush_blocks(srcs[k], cb);
+        vka_tex_drop(srcs[k]);
+    }
+}
+void vka_tex_id_bc_flush(int id, VkCommandBuffer cb) {
+    if (!cb || id <= 0 || !vka_tex_bc_dirty_any()) return;
+    pthread_mutex_lock(&g_tmu);
+    vka_img *d = NULL;
+    if (id > 0 && id < (int)TREG_ID_LIMIT) {
+        treg_ent *ep = treg_ptr(id);
+        smap_ent *se = ep && ep->t.serial ? map_get(ep->t.serial) : NULL;
+        d = se ? se->im : NULL;
+        if (d) { d->refs++; d->holds++; }
+    }
+    pthread_mutex_unlock(&g_tmu);
+    if (d) {
+        vka_tex_img_bc_flush(d, cb);
+        vka_tex_drop(d);
+    }
 }
 vka_img *vka_tex_id_img(int id, VkCommandBuffer cb) {   // the image of texture ID id (DM_VK_NANSCAN), NULL = none
     pthread_mutex_lock(&g_tmu);
