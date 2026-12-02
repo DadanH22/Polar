@@ -2716,7 +2716,7 @@ class _SockPipe:
 
 def _lz5_stream(comp):
     """LZ5 v2 blocks start with a level byte 10..49 (0x0a..0x31); ooz's own header test accepts 0x0c and 0x2c in that range, so leave those to it."""
-    return bool(comp) and 10 <= comp[0] <= 49 and comp[0] not in (0x0c, 0x2c)
+    return bool(comp) and 10 <= comp[0] <= 49 and comp[0] not in (0x0c, 0x2c) and not comp.startswith(b'\x28\xb5\x2f\xfd')  # zstd magic's first byte 0x28 = 40 would read as an LZ5 level
 
 def _start_decoder(argv, err):
     return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=dict(os.environ, DM_OODLE_SERVE='1'))
@@ -2776,7 +2776,7 @@ def oodle_said():   # what the last decoder wrote so far
     return _ASK[1].read().decode(errors='replace')
 
 def oodle_red(comp, n) -> NoReturn:
-    what = 'the LZ5 decoder (DM_LZ5_DECODER)' if _ASK is _LZ5 else 'the game\'s decoder in the Mac host'
+    what = 'the LZ5 decoder (DM_LZ5_DECODER)' if _LZ5 is not None and _ASK[0] is _LZ5[0] else 'the game\'s decoder in the Mac host'
     red(f'{what} failed on a {len(comp)} → {n} byte stream; ---- host output ----\n' + oodle_said()[-3000:])
 
 def oodle(comp, n):

@@ -382,6 +382,12 @@ class Pak:
         bad = (zlib.error,)   # a block its decoder refuses
         if e['method'] == 'Zlib': decode = zlib_block
         elif e['method'] == 'LZ4': import lz4.block; decode = lambda b, k: lz4.block.decompress(b, uncompressed_size=lz4_raw(b, k, path)); bad = (lz4.block.LZ4BlockError,)
+        elif e['method'] in ('Zstd', 'Zstandard'):
+            import nup
+            zstd = nup.zstd()
+            try: zerr = (zstd.ZstdError,)
+            except AttributeError: zerr = ()   # a zstd module without a named error class still fails closed below
+            decode = lambda b, k: zstd.decompress(b); bad = (ValueError,) + zerr   # a zstd pak block is its own stream; no Oodle/LZ5 worker
         elif not decode: raise ValueError(f'{path} is {e["method"]}-compressed in the pak')
         out, left = [], e['raw']
         for i, (s, n) in enumerate(e['blocks']):
