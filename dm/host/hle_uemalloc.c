@@ -53,9 +53,16 @@ static void used(int64_t d) {
     while (after > peak && !atomic_compare_exchange_weak(&g_peak, &peak, after)) {}
     if (after > peak && after >> 28 != peak >> 28) LOG("[mem] Unreal heap (host malloc zone) up to %.2f GB in use", after / 1073741824.0);
 }
-static size_t align_of(uint32_t a) { return a > 16 ? a : 16; }   // 0 = DEFAULT_ALIGNMENT, 16 bytes as Binned3 gives
+// Unreal's allocator requires 16-byte alignment even for small allocations (e.g. 8 bytes). Bionic's malloc() on Android arm64 can return
+// 8-byte aligned pointers for small allocations, which breaks PhysX's tst x24, #0xf alignment check. Always use memalign with at least
+// 16-byte alignment, matching the host's malloc zone behavior on Apple platforms (where malloc() is always 16-byte aligned).
+static size_t align_of(size_t n, uint32_t a) {
+    size_t minimum = n >= 0x10000 ? 0x10000 : 16;
+    return a > minimum ? a : minimum;
+}
 static void *alloc(size_t n, uint32_t a) {
-    void *p = align_of(a) == 16 ? plat_zone_malloc(g_zone, n ? n : 1) : plat_zone_memalign(g_zone, align_of(a), n ? n : 1);
+    size_t alignment = align_of(n, a);
+    void *p = plat_zone_memalign(g_zone, alignment, n ? n : 1);
     if (p) used((int64_t)plat_malloc_size(p));
     return p;
 }
@@ -73,12 +80,14 @@ static void release(void *p) { if (p) { check_freed(p, "freed"); used(-(int64_t)
 static void *realloc_aligned(void *p, size_t n, uint32_t a) {
     if (!p) return alloc(n, a);
     if (!n) { release(p); return NULL; }
-    size_t old = plat_malloc_size(p);
+    size_t old = plat_malloc_size(p), alignment = align_of(n, a);
     if (free_check()) check_freed(p, "reallocated");
-    if (align_of(a) == 16) { void *q = plat_zone_realloc(g_zone, p, n); if (q) used((int64_t)plat_malloc_size(q) - (int64_t)old); return q; }
-    if (!((uintptr_t)p & (align_of(a) - 1)) && old >= n) return p;
-    void *q = alloc(n, a); if (!q) return NULL;
-    memcpy(q, p, old < n ? old : n); release(p); return q;
+    void *q = plat_zone_realloc(g_zone, p, n);
+    if (!q) return NULL;
+    used((int64_t)plat_malloc_size(q) - (int64_t)old);
+    if (!((uintptr_t)q & (alignment - 1))) return q;   // still aligned: keep it
+    void *r = alloc(n, a); if (!r) return NULL;         // misaligned: move to a properly aligned block
+    memcpy(r, q, old < n ? old : n); release(q); return r;
 }
 
 static void *m_Malloc(void *self, size_t n, uint32_t a) {
