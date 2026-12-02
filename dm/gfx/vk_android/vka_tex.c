@@ -2134,7 +2134,7 @@ static vka_img *bc_storage_alias(vka_img *bc, int cls, VkCommandBuffer cb) {
              (unsigned long long)bc->serial, bc->w, bc->h, bc->d.format, n->w, n->h, fmt);
     return n;
 }
-static int bc_copy_levels(vka_img *s, vka_img *d, VkCommandBuffer cb, uint32_t lv0, uint32_t nlv, uint32_t l0, uint32_t nl) {
+static int bc_copy_levels_rect(vka_img *s, vka_img *d, VkCommandBuffer cb, uint32_t lv0, uint32_t nlv, uint32_t l0, uint32_t nl, uint32_t sx, uint32_t sy, uint32_t cw, uint32_t ch) {
     int copied = 0, is3d = d->depth > 1;
     for (uint32_t k = 0; k < nlv; k++) {
         uint32_t lv = lv0 + k;
@@ -2151,20 +2151,33 @@ static int bc_copy_levels(vka_img *s, vka_img *d, VkCommandBuffer cb, uint32_t l
         uint32_t slv = lv - s->base, dlv = lv - d->base;
         uint32_t sw = (s->d.width >> lv) ? (s->d.width >> lv) : 1, sh = (s->d.height >> lv) ? (s->d.height >> lv) : 1;
         uint32_t dw = (d->d.width >> lv) ? (d->d.width >> lv) : 1, dh = (d->d.height >> lv) ? (d->d.height >> lv) : 1;
-        if (sw != (dw + 3) / 4 || sh != (dh + 3) / 4) continue;
+        uint32_t dbw = (dw + 3) / 4, dbh = (dh + 3) / 4;
+        if (!((sw == dbw || (dw >= 4 && sw == dw / 4)) && (sh == dbh || (dh >= 4 && sh == dh / 4)))) continue;
+        uint32_t mw = sw < dbw ? sw : dbw, mh = sh < dbh ? sh : dbh;
+        uint32_t ox = (cw && ch) ? sx : 0, oy = (cw && ch) ? sy : 0;
+        uint32_t exw = (cw && ch) ? cw : mw, exh = (cw && ch) ? ch : mh;
+        if (ox >= mw || oy >= mh) continue;
+        if (ox + exw > mw) exw = mw - ox;
+        if (oy + exh > mh) exh = mh - oy;
+        if (!exw || !exh) continue;
         uint32_t dmax = is3d ? ((d->depth >> dlv) ? (d->depth >> dlv) : 1) : d->layers;
         if (l0 >= dmax) continue;
         uint32_t cnt = nl && l0 + nl <= dmax ? nl : (dmax - l0);
         if (!cnt) continue;
         VkImageSubresourceLayers ss = {VK_IMAGE_ASPECT_COLOR_BIT, slv, is3d ? 0 : l0, is3d ? 1 : cnt};
         VkImageSubresourceLayers ds = {VK_IMAGE_ASPECT_COLOR_BIT, dlv, is3d ? 0 : l0, is3d ? 1 : cnt};
-        VkOffset3D so = {0, 0, is3d ? (int32_t)l0 : 0}, doff = {0, 0, is3d ? (int32_t)l0 : 0};
-        VkExtent3D ex = {sw, sh, is3d ? cnt : 1};
+        // Uncompressed block-storage (src) -> 4x4 BC (dst): srcOffset & extent are in source texels (= blocks), dstOffset is in destination texels (= blocks * 4).
+        VkOffset3D so = {(int32_t)ox, (int32_t)oy, is3d ? (int32_t)l0 : 0};
+        VkOffset3D doff = {(int32_t)(ox * 4), (int32_t)(oy * 4), is3d ? (int32_t)l0 : 0};
+        VkExtent3D ex = {exw, exh, is3d ? cnt : 1};
         VkImageCopy rc = {ss, so, ds, doff, ex};
         vk.vkCmdCopyImage(cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rc);
         copied++;
     }
     return copied;
+}
+static int bc_copy_levels(vka_img *s, vka_img *d, VkCommandBuffer cb, uint32_t lv0, uint32_t nlv, uint32_t l0, uint32_t nl) {
+    return bc_copy_levels_rect(s, d, cb, lv0, nlv, l0, nl, 0, 0, 0, 0);
 }
 
 static void redo_add_locked(vka_img *im);
@@ -3801,7 +3814,7 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     }
     return vw;
 }
-void vka_tex_img_bc_sync(vka_img *s, uint32_t lv0, uint32_t l0, uint32_t nl, VkCommandBuffer cb) {
+void vka_tex_img_bc_sync_rect(vka_img *s, uint32_t lv0, uint32_t l0, uint32_t nl, uint32_t sx, uint32_t sy, uint32_t cw, uint32_t ch, VkCommandBuffer cb) {
     if (!cb || !s || !VKA_ENV("DM_VK_BC_ALIAS", 1)) return;
     // Fast-path lock-free early-out: skip unless a BC alias exists (or s itself is a BC image with a storage alias).
     if (!s->bc_alias && !s->bc_has_alias) return;
@@ -3831,7 +3844,7 @@ void vka_tex_img_bc_sync(vka_img *s, uint32_t lv0, uint32_t l0, uint32_t nl, VkC
     for (int k = 0; k < ndst; k++) {
         vka_img *d = dsts[k];
         vka_tex_own(d, cb);
-        int copied = bc_copy_levels(blocks, d, cb, lv0, 1, l0, nl);
+        int copied = bc_copy_levels_rect(blocks, d, cb, lv0, 1, l0, nl, sx, sy, cw, ch);
         if (copied > 0) {
             any_copied = 1;
             vka_img_written(d);
@@ -3846,14 +3859,17 @@ void vka_tex_img_bc_sync(vka_img *s, uint32_t lv0, uint32_t l0, uint32_t nl, VkC
             pthread_mutex_unlock(&g_tmu);
             static _Atomic int nbc;
             if (atomic_fetch_add(&nbc, 1) < 16)
-                VLOG("BC alias sync: storage serial %llu (%ux%u fmt %#x lv %u) -> BC serial %llu (%ux%u fmt %#x)",
-                     (unsigned long long)blocks->serial, blocks->w, blocks->h, blocks->d.format, lv0,
+                VLOG("BC alias sync: storage serial %llu (%ux%u fmt %#x lv %u rect %u,%u+%ux%u) -> BC serial %llu (%ux%u fmt %#x)",
+                     (unsigned long long)blocks->serial, blocks->w, blocks->h, blocks->d.format, lv0, sx, sy, cw, ch,
                      (unsigned long long)d->serial, d->w, d->h, d->d.format);
         }
     }
     if (any_copied) vka_barrier(cb);
     for (int k = 0; k < ndst; k++) vka_tex_drop(dsts[k]);
     vka_tex_drop(blocks);
+}
+void vka_tex_img_bc_sync(vka_img *s, uint32_t lv0, uint32_t l0, uint32_t nl, VkCommandBuffer cb) {
+    vka_tex_img_bc_sync_rect(s, lv0, l0, nl, 0, 0, 0, 0, cb);
 }
 void vka_tex_id_bc_sync(int id, VkCommandBuffer cb) {
     if (!cb || id <= 0 || !VKA_ENV("DM_VK_BC_ALIAS", 1)) return;

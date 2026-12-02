@@ -933,11 +933,11 @@ uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *
     if (g) { n = g->hi - addr; if (n > len) n = len; *buf = g->buf; *off = g->boff + (addr - g->lo); }
     return n;
 }
-int vka_addr_next(uint64_t cur, uint64_t end, uint64_t *run_lo, uint64_t *run_len, VkBuffer *buf, VkDeviceSize *off) {
+int vka_addr_next_phys(uint64_t cur, uint64_t end, uint64_t *run_lo, uint64_t *run_len, VkBuffer *buf, VkDeviceSize *off, uint64_t *phys_addr) {
     if (cur >= end) return 0;
     pthread_rwlock_rdlock(&g_rw);
     int have_p = 0, have_v = 0;
-    uint64_t plo = 0, phi = 0, vlo = 0, vhi = 0;
+    uint64_t plo = 0, phi = 0, vlo = 0, vhi = 0, vphys = 0;
     VkBuffer pbuf = VK_NULL_HANDLE, vbuf = VK_NULL_HANDLE;
     VkDeviceSize poff = 0, voff = 0;
     int i = sg_find((uintptr_t)cur);
@@ -966,6 +966,7 @@ int vka_addr_next(uint64_t cur, uint64_t end, uint64_t *run_lo, uint64_t *run_le
                 if (p1 > p0) {
                     vlo = g_vm[vi].vlo + (uint64_t)(p0 - g_vm[vi].plo);
                     vhi = g_vm[vi].vlo + (uint64_t)(p1 - g_vm[vi].plo);
+                    vphys = (uint64_t)p0;
                     vbuf = g_sg[pi].buf;
                     voff = (VkDeviceSize)(p0 - g_sg[pi].lo);
                     have_v = 1;
@@ -978,10 +979,15 @@ int vka_addr_next(uint64_t cur, uint64_t end, uint64_t *run_lo, uint64_t *run_le
     if (!have_p && !have_v) return 0;
     if (have_p && (!have_v || plo <= vlo)) {
         *run_lo = plo; *run_len = phi - plo; *buf = pbuf; *off = poff;
+        if (phys_addr) *phys_addr = plo;
     } else {
         *run_lo = vlo; *run_len = vhi - vlo; *buf = vbuf; *off = voff;
+        if (phys_addr) *phys_addr = vphys;
     }
     return 1;
+}
+int vka_addr_next(uint64_t cur, uint64_t end, uint64_t *run_lo, uint64_t *run_len, VkBuffer *buf, VkDeviceSize *off) {
+    return vka_addr_next_phys(cur, end, run_lo, run_len, buf, off, NULL);
 }
 int vka_vmap_overlaps_phys(uint64_t paddr, uint64_t plen, uint64_t vlo, uint64_t vhi) {
     if (!plen || vlo >= vhi || !atomic_load_explicit(&g_nvm_a, memory_order_relaxed)) return 0;
@@ -997,6 +1003,22 @@ int vka_vmap_overlaps_phys(uint64_t paddr, uint64_t plen, uint64_t vlo, uint64_t
         uint64_t pa = (uint64_t)g_vm[vi].plo + (a - (uint64_t)g_vm[vi].vlo);
         uint64_t pb = pa + (b - a);
         if (pa < pend && paddr < pb) { hit = 1; break; }
+    }
+    pthread_rwlock_unlock(&g_rw);
+    return hit;
+}
+int vka_vmap_any_dirty(uint64_t vlo, uint64_t vhi, uint64_t stamp) {
+    if (vlo >= vhi || !atomic_load_explicit(&g_nvm_a, memory_order_relaxed)) return 0;
+    int hit = 0;
+    pthread_rwlock_rdlock(&g_rw);
+    int vi = vm_find((uintptr_t)vlo);
+    if (vi < 0 || g_vm[vi].vhi <= vlo) vi++;
+    for (; vi < g_nvm && g_vm[vi].vlo < vhi; vi++) {
+        uint64_t a = vlo > g_vm[vi].vlo ? vlo : g_vm[vi].vlo;
+        uint64_t b = vhi < g_vm[vi].vhi ? vhi : g_vm[vi].vhi;
+        if (b <= a) continue;
+        uintptr_t pa = g_vm[vi].plo + (uintptr_t)(a - g_vm[vi].vlo);
+        if (nvn_dirty_since((const void *)pa, (size_t)(b - a), stamp)) { hit = 1; break; }
     }
     pthread_rwlock_unlock(&g_rw);
     return hit;

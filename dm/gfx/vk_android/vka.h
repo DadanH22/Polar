@@ -266,7 +266,9 @@ uint64_t vka_canon(uint64_t addr);                    // resolves a mapped virtu
 int vka_mem_release(uintptr_t lo, uintptr_t hi);    // the host gives [lo, hi) back: segments there are given back first; 0 = the host releases the range itself
 uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // bytes from addr (at most len) in the segment that holds addr, 0 = none
 int vka_addr_next(uint64_t cur, uint64_t end, uint64_t *run_lo, uint64_t *run_len, VkBuffer *buf, VkDeviceSize *off);   // next placed (physical or virtual-aliased) run in [cur, end); 0 = none
+int vka_addr_next_phys(uint64_t cur, uint64_t end, uint64_t *run_lo, uint64_t *run_len, VkBuffer *buf, VkDeviceSize *off, uint64_t *phys_addr);   // same, also returns backing physical guest address
 int vka_vmap_overlaps_phys(uint64_t paddr, uint64_t plen, uint64_t vlo, uint64_t vhi);   // 1 = some g_vm mapping in [vlo, vhi) maps to physical bytes overlapping [paddr, paddr + plen)
+int vka_vmap_any_dirty(uint64_t vlo, uint64_t vhi, uint64_t stamp);   // 1 = some physical page backing [vlo, vhi) was CPU-written since stamp
 int vka_vmap_range_info(uint64_t addr, uint64_t limit, uint64_t *max_end, uint64_t *mapped_bytes, uint32_t *nruns);   // mapped virtual-pool span in [addr, addr + limit)
 uint32_t vka_vmap_fill_pt(uint64_t addr, uint64_t size, uint64_t sink_bda, uint64_t *pt, uint32_t max_entries);   // fill 64 KiB-page BDA table + trailing sink sentinel
 void vka_tbuf_vmap(uint64_t addr, uint64_t n, int unmap);   // vka_tbuf.c: virtual pool map/unmap overlapping a cached buffer-texture image
@@ -480,6 +482,7 @@ uint32_t vka_tex_fb_loop_take(void);                // attachment aspects sample
 void vka_tex_fb_loop_or(uint32_t mask);             // restore cached feedback loop aspects for a memoized stage write
 void vka_tex_id_bc_sync(int id, VkCommandBuffer cb);   // a storage image written by compute: copy its blocks into any aliased BC-compressed image over the same memory
 void vka_tex_img_bc_sync(vka_img *s, uint32_t lv0, uint32_t l0, uint32_t nl, VkCommandBuffer cb);   // an uncompressed block-storage image written by RP/copy/clear/compute: sync blocks to aliased BC images
+void vka_tex_img_bc_sync_rect(vka_img *s, uint32_t lv0, uint32_t l0, uint32_t nl, uint32_t sx, uint32_t sy, uint32_t cw, uint32_t ch, VkCommandBuffer cb);   // same, syncing only a dirty sub-rect (cw=ch=0: whole level)
 
 // ---------- Shaders (vka_shader.c) ----------
 // The game's Vulkan shader library, <pack>/shaders/v-<DMSH_VK_CHAIN>/dmsh_vk.lib (DM_VK_SHLIB overrides the path), loaded at the first program the replay resolves.
