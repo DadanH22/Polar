@@ -1450,13 +1450,33 @@ static int mem_read(uint64_t addr, void *out, size_t n) {
 // does (nvn2_stage, sph_stage; "?" when the code cannot be read): NVN2 control +0x56 says compute / task / mesh, else the code's SPH type; a Maxwell compute area has a header.
 // Nothing leaves the phone: the file is the player's to attach (android/SHADERS.md "Shaders the library lacks")
 static const char *miss_stage(const prog_t *p, unsigned i) {
-    const uint8_t *c = nvn_prog_ctl(p, i);   // (the guest's section is valid only inside nvnProgramSetShaders: the host's copy of an NVN2 one)
-    if (!c) return "?";
-    static const char *by[8] = {NULL, NULL, NULL, NULL, NULL, "compute", "task", "mesh"}; uint8_t b = c[0x56];
-    if (b < 8 && by[b]) return by[b];
-    uint8_t w[4];
-    if (!p->sd[i].data || !mem_read(p->sd[i].data, w, 4)) return "?";   // NVN2: the SPH's word 0 starts the code area
-    uint32_t sw; memcpy(&sw, w, 4);
+    const uint8_t *c = nvn_prog_ctl(p, i);
+    uint32_t clen = c ? nvn_prog_ctl_len(p, i) : 0;
+    if (!c || clen < 8) return "?";
+    uint32_t magic, ver; memcpy(&magic, c, 4); memcpy(&ver, c + 4, 4);
+    uint32_t sw = 0;
+    if (magic == 0x98761234u && ver == 0xc9u) {
+        static const char *by[8] = {NULL, NULL, NULL, NULL, NULL, "compute", "task", "mesh"};
+        uint8_t b = clen > 0x56 ? c[0x56] : 0;
+        if (b < 8 && by[b]) return by[b];
+        uint8_t w[4];
+        if (!p->sd[i].data || !mem_read(p->sd[i].data, w, 4)) return "?";   // NVN2: the SPH's word 0 starts the code area
+        memcpy(&sw, w, 4);
+    } else {
+        // Maxwell / NVN1: 0x30-byte code header (0x12345678 graphics + 0x50-byte SPH at +0x30, 0x12345679 compute) or headerless compute with thread group at control +0x748
+        uint8_t hdr[0x34];
+        if (!p->sd[i].data || !mem_read(p->sd[i].data, hdr, sizeof hdr)) return "?";
+        uint32_t cmagic; memcpy(&cmagic, hdr, 4);
+        if (cmagic == 0x12345679u) return "compute";
+        if (cmagic == 0x12345678u) memcpy(&sw, hdr + 0x30, 4);
+        else {
+            if (clen >= 0x754) {
+                uint32_t tg[3]; memcpy(tg, c + 0x748, sizeof tg);
+                if (tg[0] && tg[1] && tg[2]) return "compute";
+            }
+            return "?";
+        }
+    }
     unsigned ty = sw >> 10 & 0xf;
     if (ty == 0 && (sw & 0x1f) == 1) return "vertex";
     static const char *g[6] = {NULL, "vertex", "hull", "domain", "geometry", "pixel"};
@@ -1543,8 +1563,9 @@ static void layer_request(const prog_t *p, const vka_shlib *LY) {
     uint64_t kk[6] = {0}; const char *st[6] = {0};
     pthread_mutex_lock(&g_req_mu);
     for (unsigned i = 0; i < p->nstage && i < 6; i++) {
-        const uint8_t *ctl = nvn_prog_ctl(p, i); uint8_t md[8]; uint32_t nctl = 0, ncode = 0;
-        if (!ctl || !prog_key(p, i, md)) continue;
+        const uint8_t *ctl = nvn_prog_ctl(p, i); uint32_t clen = ctl ? nvn_prog_ctl_len(p, i) : 0;
+        uint8_t md[8]; uint32_t nctl = 0, ncode = 0;
+        if (!ctl || !clen || !prog_key(p, i, md)) continue;
         kk[i] = vka_shlib_key(md); st[i] = miss_stage(p, i);
         if ((LY && vka_shlib_find(LY, kk[i])) || vka_keyset_has(&g_req, kk[i])) continue;
         if (g_req.n >= VKA_KEYSET_CAP) {   // (not marked any more: the request file says it was asked for)
@@ -1555,7 +1576,7 @@ static void layer_request(const prog_t *p, const vka_shlib *LY) {
         nvn_ctl_lens(ctl, &nctl, &ncode);
         if (!p->sd[i].data || !ncode || ncode >= (1u << 24)) continue;
         void *code = malloc(ncode); if (!code) continue;
-        if (mem_read(p->sd[i].data, code, ncode)) vka_lreq_add(r, kk[i], ctl, PROG_CTL_LEN_HOST, code, ncode);
+        if (mem_read(p->sd[i].data, code, ncode)) vka_lreq_add(r, kk[i], ctl, clen, code, ncode);
         free(code);
     }
     for (unsigned a = 0; a < 6; a++) for (unsigned b = 0; b < 6; b++)   // (pairs already recorded this run: not again)

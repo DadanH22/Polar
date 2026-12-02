@@ -278,7 +278,8 @@ int nvn_tex_mirror_t2t(const tex_t *s, unsigned sl, unsigned ss, const NVNcopyRe
 // a stage whose code area was not yet in any memory pool then is computed the first time it is asked for. Returns 0 = no such stage
 int prog_key(const prog_t *p, unsigned stage, uint8_t key[8]);
 int prog_key_alt(const prog_t *p, unsigned stage, uint8_t key[8]);
-const uint8_t *nvn_prog_ctl(const prog_t *p, unsigned stage);   // an NVN2 stage's control section (0xd8 bytes) as nvnProgramSetShaders saw it; NULL = none (Maxwell section, or keys set by the replayer)
+const uint8_t *nvn_prog_ctl(const prog_t *p, unsigned stage);   // a stage's control section (0xd8 bytes for NVN2, up to 0x880 for Maxwell/NVN1) as nvnProgramSetShaders saw it; NULL = none
+uint32_t nvn_prog_ctl_len(const prog_t *p, unsigned stage);     // byte length of nvn_prog_ctl(p, stage); 0 = none
 void nvn_ctl_lens(const void *control, uint32_t *nctl, uint32_t *ncode);   // a control section's bytes in the shader key and its code area's length (NVN or NVN2), hle_nvn.c
 void mtl_reg_samp(int id, const samp_par *p);
 void mtl_prog_release(prog_t *p);

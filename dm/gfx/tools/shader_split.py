@@ -1833,6 +1833,90 @@ def bdt_shaders(path, rel, ents, out):
             for nm, b in bnd3_members(d, label):
                 if b[:4] == b'\x91\x68\x86\x19': out.extend(glslc_shaders(b, f'{label}/{nm}'))
 
+PKH, KPKY = b'PKH\0', b'KPKy'
+
+def pkh_entries(path):
+    """Shift/Marvelous .pk archive (GOD EATER 3: archive00.pk / archive_patch10.pk), indexed by the .pkh file beside it:
+    big-endian 'PKH\\0', u32 entry count, then count 24-byte entries {u32 hash, u32 pad, u64 offset, u32 uncomp_size, u32 comp_size}
+    (comp_size == 0 means stored uncompressed). → [(hash, offset, uncomp_size, comp_size)], or None when there is no valid .pkh beside the file"""
+    idx = path[:-3] + '.pkh'
+    if not path.endswith('.pk') or not os.path.exists(idx): return None
+    with open(idx, 'rb') as f: d = f.read()
+    if len(d) < 8 or d[:4] != PKH: return None
+    count = struct.unpack_from('>I', d, 4)[0]
+    if 8 + count * 24 > len(d): return None
+    return [(h, off, usz, csz) for h, off, usz, csz in struct.iter_unpack('>I4xQII', d[8:8 + count * 24]) if usz >= 0x40]
+
+def pk_jobs(files, parts=64):
+    """The entries of every .pk archive with a .pkh index, sorted by offset and split into ranges of roughly equal stored size.
+    → ([(path, rel, (PKH, entries)), …], the .pk paths taken)"""
+    jobs, taken = [], set()
+    for p, r in files:
+        ents = pkh_entries(p)
+        if ents is None: continue
+        taken.add(p); ents.sort(key=lambda e: e[1])
+        total = sum(e[3] or e[2] for e in ents)
+        step = max(total / parts, 1); cur, size = [], 0
+        for e in ents:
+            cur.append(e); size += e[3] or e[2]
+            if size >= step: jobs.append((p, r, (PKH, tuple(cur)))); cur, size = [], 0
+        if cur: jobs.append((p, r, (PKH, tuple(cur))))
+    return jobs, taken
+
+def _kpky_shaders(d, label, out):
+    """Shift/Marvelous KPKy shader container (.csp): little-endian 'KPKy', u32 count, u32 reserved, count u32 offsets, count u32 sizes.
+    Each sub-entry is a BNSH block; alternating (vertex, pixel) sub-entries are given a shared #var<pair> tag so var_pairs pairs them."""
+    if len(d) < 12 or d[:4] != KPKY: return
+    cnt = struct.unpack_from('<I', d, 4)[0]
+    if cnt == 0 or cnt > 256 or 12 + cnt * 8 > len(d): return
+    offs = struct.unpack_from(f'<{cnt}I', d, 12)
+    sizes = struct.unpack_from(f'<{cnt}I', d, 12 + cnt * 4)
+    blocks = []
+    for j in range(cnt):
+        o, s = offs[j], sizes[j]
+        if s < 0x80 or o + s > len(d) or d[o:o + 8] != b'BNSH\0\0\0\0':
+            blocks.append(None); continue
+        try: sh = bnsh_shaders(d, o, f'{label}#KPKy#{j}')
+        except (SystemExit, Exception): sh = []
+        blocks.append(sh)
+    paired = set()
+    for p in range(cnt // 2):
+        a, b = blocks[2 * p], blocks[2 * p + 1]
+        if a and b and len(a) == 1 and len(b) == 1 and a[0][1] == 'vs' and b[0][1] == 'ps':
+            tag = f'{label}#KPKy#var{p}'
+            out.append((tag, a[0][1], a[0][2], a[0][3]))
+            out.append((tag, b[0][1], b[0][2], b[0][3]))
+            paired.add(2 * p); paired.add(2 * p + 1)
+    for j, sh in enumerate(blocks):
+        if sh and j not in paired: out.extend(sh)
+
+def pk_shaders(path, rel, ents, out):
+    """Scan a range of .pk entries by peeking only the first 64 decompressed bytes (streaming zlib) to skip non-shader blobs without decompressing them."""
+    with open(path, 'rb') as f:
+        f.seek(0, os.SEEK_END); fsize = f.tell()
+        for h, off, usz, csz in ents:
+            rlen = csz or usz
+            if usz < 0x40 or usz > 0x4000000 or off + rlen > fsize: continue
+            f.seek(off)
+            peek = f.read(min(rlen, 512))
+            if csz:
+                try: head = zlib.decompressobj().decompress(peek, 64)
+                except zlib.error: continue
+            else:
+                head = peek[:64]
+            if head[:4] != KPKY and head[:8] != b'BNSH\0\0\0\0': continue
+            f.seek(off); raw = f.read(rlen)
+            if csz:
+                try: d = zlib.decompress(raw)
+                except zlib.error: continue
+            else:
+                d = raw
+            label = f'/{rel}#{h:08x}'
+            if d[:4] == KPKY: _kpky_shaders(d, label, out)
+            elif d[:8] == b'BNSH\0\0\0\0':
+                try: out.extend(bnsh_shaders(d, 0, label))
+                except (SystemExit, Exception): pass
+
 class LzxError(Exception): pass
 
 # MonoGame's compressed XNB (Stardew Valley: 3,535 of its 3,549 .xnb files): ContentManager.cs knows
@@ -3957,6 +4041,9 @@ def scan_file_in(args):
     if len(args) > 2 and head[:4] == b'BDF3':   # entries of a FromSoftware dvdbnd archive (bdt_jobs)
         bdt_shaders(path, rel, args[2], found)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == PKH:   # entries of a Shift/Marvelous .pk archive indexed by .pkh (pk_jobs)
+        pk_shaders(path, rel, args[2][1], found)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2:   # a range of LINKDATA entries (linkdata_jobs)
         linkdata_shaders(path, rel, args[2], found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -4504,6 +4591,7 @@ def scan_jobs(files, want=None, mains=(), nros=()):
     tr_jobs, trp = trpfs_jobs(files)   # Pokémon Legends: Z-A's Trinity packs (data.trpfs and its index data.trpfd), decoded by the game's own Oodle in the Mac host
     ue_jobs, uep = ue_legacy_jobs(files, mains=mains)   # Unreal paks with inline shaders: DRAGON QUEST XI S's legacy ones (the game's own LZ5 in the Mac host), OCTOPATH TRAVELER II's (Zlib)
     bd_jobs, bdts = bdt_jobs(files)   # Dark Souls Remastered's dvdbnd archives: the entries of each .bdt by its .bhd5 index, in ranges
+    pk_j, pks = pk_jobs(files)   # Shift/Marvelous .pk archives (GOD EATER 3): entries indexed by .pkh, KPKy containers holding BNSH shaders
     arc_jobs, arcs = smash_arc_jobs(files)   # Super Smash Bros. Ultimate's data.arc: its current files, in ranges
     pz_jobs, pkzs = pkz_jobs(files)   # Bayonetta 3's PKZ archives, Oodle Kraken decoded by the game's own decoder in the Mac host
     ck_jobs, cpks = cpk_jobs(files)   # Bayonetta 2's CRI CPK archives (CRILAYLA entries)
@@ -4518,8 +4606,8 @@ def scan_jobs(files, want=None, mains=(), nros=()):
     pd_jobs, pdats = pdat_jobs(by_head)
     tt_jobs, ttdats = ttdat_jobs(files)   # TT Games' DATs: only indexed .nnx_shaders, Oodle through the game's own decoder
     fg_jobs, forges = forge_jobs(by_head)   # Ubisoft Anvil .forge archives, THFIRE Oodle blocks decoded into GPUCODEONLY shaders
-    big += pak_jobs + hg_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + pd_jobs + tt_jobs + fg_jobs
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in hg_paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in pdats and p not in ttdats and p not in forges]
+    big += pak_jobs + hg_jobs + tr_jobs + ue_jobs + bd_jobs + pk_j + arc_jobs + pz_jobs + ck_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + pd_jobs + tt_jobs + fg_jobs
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in hg_paks and p not in trp and p not in uep and p not in bdts and p not in pks and p not in arcs and p not in pkzs and p not in cpks and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in pdats and p not in ttdats and p not in forges]
     if want is not None: big, files = [j for j in big if j[1] in want], [f for f in files if f[1] in want]
     return big, files
 

@@ -1073,10 +1073,14 @@ NVN(nvnProgramFinalize, void, NVNprogram *p) {
     mtl_prog_release((prog_t *)p); ((prog_t *)p)->magic = 0; pk_drop(p);
 }
 // a program's per-stage keys (side table: guest NVNprogram address → host object; bit i of ok = stage i computed)
-// ctl: an NVN2 stage's control section (its first 0xd8 bytes), copied at nvnProgramSetShaders (the guest's section is valid only during that call), for the Android shader layer
-// (vka_shader.c: a shader the library lacks is built from its control section and code); ctl_ok bit i = stage i has one
+// ctl: a stage's control section (0xd8 bytes for NVN2, up to 0x880 bytes for Maxwell/NVN1), allocated on demand and copied at nvnProgramSetShaders
+// (the guest's section is valid only during that call), for the Android shader layer (vka_shader.c: a shader the library lacks is built from its control section and code); ctl_ok bit i = stage i has one
 #define PROG_CTL_LEN 0xd8
-typedef struct { uint8_t key[6][8]; uint8_t alt_key[6][8]; uint8_t ok; uint8_t alt_ok; uint8_t ctl_ok; uint8_t ctl[6][PROG_CTL_LEN]; } prog_keys_t;
+typedef struct { uint8_t key[6][8]; uint8_t alt_key[6][8]; uint8_t ok; uint8_t alt_ok; uint8_t ctl_ok; uint16_t ctl_len[6]; uint8_t *ctl[6]; } prog_keys_t;
+static void pk_free_ctls(prog_keys_t *k) {
+    for (int i = 0; i < 6; i++) { free(k->ctl[i]); k->ctl[i] = NULL; k->ctl_len[i] = 0; }
+    k->ctl_ok = 0;
+}
 static pthread_mutex_t g_pk_mu = PTHREAD_MUTEX_INITIALIZER; static plat_ptrmap_t *g_pk;   // a dedicated table (keys not shared with other side tables)
 static prog_keys_t *pk_get(const void *p, int make) {
     pthread_mutex_lock(&g_pk_mu);
@@ -1089,7 +1093,7 @@ static prog_keys_t *pk_get(const void *p, int make) {
 static void pk_drop(const void *p) {
     pthread_mutex_lock(&g_pk_mu);
     prog_keys_t *k = g_pk ? (prog_keys_t *)plat_ptrmap_get(g_pk, p) : NULL;
-    if (k) { plat_ptrmap_remove(g_pk, p); free(k); }
+    if (k) { plat_ptrmap_remove(g_pk, p); pk_free_ctls(k); free(k); }
     pthread_mutex_unlock(&g_pk_mu);
 }
 // mapped = 1: computed only when the code area is in a registered memory pool (at SetShaders: Mario sets some programs with an unmapped address first and fills it in before the first draw)
@@ -1148,6 +1152,7 @@ int prog_key_alt(const prog_t *p, unsigned st, uint8_t key[8]) {
     return 1;
 }
 const uint8_t *nvn_prog_ctl(const prog_t *p, unsigned st) { prog_keys_t *k = st < 6 ? pk_get(p, 0) : NULL; return k && (k->ctl_ok >> st & 1) ? k->ctl[st] : NULL; }
+uint32_t nvn_prog_ctl_len(const prog_t *p, unsigned st) { prog_keys_t *k = st < 6 ? pk_get(p, 0) : NULL; return k && (k->ctl_ok >> st & 1) ? k->ctl_len[st] : 0; }
 // The Android frame replayer (vka_replay.c): a captured program's stage keys (its shader data is not in the capture)
 void nvn_prog_keys_set(const prog_t *p, const uint8_t key[6][8], uint8_t ok) { prog_keys_t *k = pk_get(p, 1); memcpy(k->key, key, sizeof k->key); k->ok = ok; k->alt_ok = 0; }
 
@@ -1198,11 +1203,16 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
     static const char *trace; static int trace_init;
     if (!trace_init) { trace = getenv("DM_NVN_PROGTRACE"); trace_init = 1; }
     prog_keys_t *k = pk_get(p, 1);
-    k->ok = 0; k->alt_ok = 0; k->ctl_ok = 0;
+    k->ok = 0; k->alt_ok = 0; pk_free_ctls(k);
     for (int i = 0; i < n; i++) {
         if (keys_hash_ex(&sd[i], 1, 0, k->key[i])) k->ok |= (uint8_t)(1u << i);
         if (keys_hash_ex(&sd[i], 1, 1, k->alt_key[i])) k->alt_ok |= (uint8_t)(1u << i);
-        if (sd[i].control && nvn2_ctl(sd[i].control)) { memcpy(k->ctl[i], sd[i].control, PROG_CTL_LEN); k->ctl_ok |= (uint8_t)(1u << i); }
+        if (sd[i].control) {
+            uint32_t nctl = 0, ncode = 0; nvn_ctl_lens(sd[i].control, &nctl, &ncode);
+            uint32_t save_len = nvn2_ctl(sd[i].control) ? PROG_CTL_LEN : nctl;
+            uint8_t *copy = save_len ? malloc(save_len) : NULL;
+            if (copy) { memcpy(copy, sd[i].control, save_len); k->ctl[i] = copy; k->ctl_len[i] = (uint16_t)save_len; k->ctl_ok |= (uint8_t)(1u << i); }
+        }
         shdump_bound(&sd[i]);
         // Diagnostic: trace the loader of selected shader keys (comma-separated hex).
         if (trace && (k->ok & (1u << i))) {
