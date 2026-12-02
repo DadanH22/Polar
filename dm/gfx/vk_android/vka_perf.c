@@ -9,6 +9,7 @@
 // stretch and 94-98 ms after 2.6 s of idle GPU: its clock follows load). DM_VK_ADPF_GPU=0 (live) reports CPU time only
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_aff.h"
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <sys/resource.h>
@@ -124,6 +125,7 @@ static int64_t span_target(double period_s, int pct) { (void)period_s; int64_t v
 uint64_t vka_floor_span_of(uint64_t f); uint64_t vka_frame_start_ns(uint64_t f); uint64_t now_ns(void);
 static void pace_tick(double period_s);
 void vka_perf_frame(double period_s) {
+    vka_floor_present(period_s);
     pace_tick(period_s);
     if (period_s > 0.004 && period_s < 0.2) {   // the shortest period the game asked for (vka_dev.c vka_floor_period_ns)
         extern _Atomic int64_t vka_period_min_ns; int64_t p = (int64_t)(period_s * 1e9), m = atomic_load_explicit(&vka_period_min_ns, memory_order_relaxed);
@@ -177,12 +179,24 @@ void vka_perf_frame(double period_s) {
 #include "vka_pace.h"
 void vka_worker_waits(uint64_t *room_ns, uint64_t *sub_ns); uint64_t vka_worker_sub_cpu(void); void mtl_stats(uint64_t *passes, uint64_t *draws);
 const char *vka_floor_state(int *pct, int *res); void vka_present_rates(int *fps, double *hz);
+static _Atomic int g_thermal_status = -1;
+static _Atomic uint64_t g_thermal_ts;
 static int pace_thermal(float *headroom) {   // the thermal status (-1: not available) and the headroom (NaN when the platform has none)
     static int looked; static void *mgr; static int (*st)(void *); static float (*hr)(void *, int);
     if (!looked) { looked = 1; void *h = dlopen("libandroid.so", RTLD_NOW); void *(*acq)(void) = h ? (void *(*)(void))dlsym(h, "AThermal_acquireManager") : NULL;
                    if (acq) { mgr = acq(); st = (int (*)(void *))dlsym(h, "AThermal_getCurrentThermalStatus"); hr = (float (*)(void *, int))dlsym(h, "AThermal_getThermalHeadroom"); } }
-    *headroom = mgr && hr ? hr(mgr, 0) : __builtin_nanf("");
-    return mgr && st ? st(mgr) : -1;
+    if (headroom) *headroom = mgr && hr ? hr(mgr, 0) : __builtin_nanf("");
+    int s = mgr && st ? st(mgr) : -1;
+    atomic_store_explicit(&g_thermal_status, s, memory_order_relaxed);
+    atomic_store_explicit(&g_thermal_ts, now_ns(), memory_order_relaxed);
+    return s;
+}
+int vka_perf_thermal_status(void) {
+    uint64_t now = now_ns(), last = atomic_load_explicit(&g_thermal_ts, memory_order_relaxed);
+    if (!last || now - last >= 2000000000ull) {
+        if (atomic_compare_exchange_strong(&g_thermal_ts, &last, now)) return pace_thermal(NULL);
+    }
+    return atomic_load_explicit(&g_thermal_status, memory_order_relaxed);
 }
 static void pace_cpu(char *b, size_t n) {   // "now/cap" MHz of each cpufreq policy
     size_t o = 0; b[0] = 0;
@@ -265,7 +279,11 @@ static void pace_tick(double period_s) {
     int pct = H.report2 && H.wd_create && H.wd_gpu && VKA_ENV("DM_VK_ADPF_GPU", 1) ? span_pct() : 0;
     pthread_mutex_lock(&g_mu); int have = g_state > 0 && g_s; int64_t tg = g_target; pthread_mutex_unlock(&g_mu);   // (other threads join the session under g_mu)
     char adpf[64]; if (!have) snprintf(adpf, sizeof adpf, "no session"); else if (pct) snprintf(adpf, sizeof adpf, "span against %.1f ms", tg / 1e6); else snprintf(adpf, sizeof adpf, "present period against %.1f ms", tg / 1e6);
-    char flb[48]; if (fl < 0) snprintf(flb, sizeof flb, "%s", fk); else snprintf(flb, sizeof flb, "%s %d %% (%d)", fk, fl, flr);
+    int vka_floor_adapt_state(void);
+    int as = vka_floor_adapt_state();
+    char flb[72];
+    if (fl < 0) snprintf(flb, sizeof flb, "%s%s", fk, as >= 0 ? (as ? " (adapt on)" : " (adapt idle)") : "");
+    else snprintf(flb, sizeof flb, "%s %d %% (%d%s)", fk, fl, flr, as >= 0 ? (as ? "; adapt on" : "; adapt idle") : "");
     VLOG("pace up to frame %llu (%.1f s): interval %s; %.1f fps; GPU busy p50/p90 %.1f/%.1f ms, recording start to GPU end p50/p90 %.1f/%.1f ms; replay recording %.1f ms a frame (its CPU %.1f), %.0f draws; "
          "GPU clock floor %s; ADPF %s; window %d fps, panel %.2f Hz; thermal %d, headroom %.2f; CPU MHz %s; GPU MHz %s",
          (unsigned long long)f, s, itv, nf / s, vkpace_pct(P.gpu_us, P.ng, 50), vkpace_pct(P.gpu_us, P.ng, 90), vkpace_pct(P.span_us, P.ns, 50), vkpace_pct(P.span_us, P.ns, 90),
@@ -345,6 +363,7 @@ static void ts_busiest(const tsnap *base, const tsnap *now, char *out, size_t n)
 }
 static void *ts_main(void *a) {
     (void)a; pthread_setname_np(pthread_self(), "dm-lfthreads");
+    if (VKA_ENV("DM_VK_AFF_AUTO", 1) && !VKA_ENV("DM_VK_AFF_ALL", 0)) { vka_aff_masks aff = vka_aff_topology(); vka_aff_pin_self(aff.little); }
     tsnap *tmp = malloc(sizeof *tmp), *base = malloc(sizeof *base); if (!tmp || !base) return NULL;
     uint64_t next = 0;
     pthread_mutex_lock(&g_tsmu);

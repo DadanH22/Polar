@@ -22,6 +22,7 @@
 #include "../nvn/nvn_dirty.h"
 #include "vka_place.h"
 #include "vka_gmem.h"
+#include "vka_aff.h"
 #include "vka_lowram.h"
 #include "../../host/dm.h"
 #include <errno.h>
@@ -1896,6 +1897,7 @@ static void rss_log(const char *why) {
 }
 static void *rss_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-rss");
+    if (VKA_ENV("DM_VK_AFF_AUTO", 1) && !VKA_ENV("DM_VK_AFF_ALL", 0)) { vka_aff_masks aff = vka_aff_topology(); vka_aff_pin_self(aff.little); }
     const char *e = getenv("DM_MEM_RSSLOG"); int period = e && *e ? atoi(e) : 60;
     if (period <= 0) return NULL;
     uint64_t vka_frame(void); int first = 0; uint64_t last = mono_ns();

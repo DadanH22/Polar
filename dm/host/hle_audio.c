@@ -75,7 +75,11 @@ static void notify_release(aout *a) {
 
 void dm_host_helper_qos(plat_qos_t q);   // hle_thread.c: under DM_QOS_MAP a helper thread sets its own class instead of inheriting its creator's
 static void *event_notify(void *p) {
-    aout *a = p; dm_host_helper_qos(PLAT_QOS_USER_INTERACTIVE);   // the game's audio thread waits on the release event it signals
+    aout *a = p;
+#if defined(__ANDROID__)
+    pthread_setname_np(pthread_self(), "dm-audio-ev");
+#endif
+    dm_host_helper_qos(PLAT_QOS_USER_INTERACTIVE);   // the game's audio thread waits on the release event it signals
     for (;;) {
         plat_sem_wait_ns(a->notify_sem, -1);
         if (atomic_exchange_explicit(&a->notify_pending, 0, memory_order_acq_rel) && a->event)
@@ -271,6 +275,9 @@ struct aa_out { AAudioStream *s; aout *a; int rate, ch; nx_rs rs; int16_t *scrat
                 int16_t *ring; uint32_t target; _Atomic uint32_t rh, rt; pthread_t ft; _Atomic int frun; int fon; };   // the ring, in frames of 48 kHz at the device's channels
 static void *aa_feeder(void *p) {
     struct aa_out *o = p; aout *a = o->a; int16_t tmp[FEED_CHUNK * FEED_MAXCH];
+#if defined(__ANDROID__)
+    pthread_setname_np(pthread_self(), "dm-audio-feed");
+#endif
     dm_host_helper_qos(PLAT_QOS_USER_INTERACTIVE);
     while (atomic_load_explicit(&o->frun, memory_order_acquire)) {
         uint32_t rt = atomic_load_explicit(&o->rt, memory_order_relaxed), rh = atomic_load_explicit(&o->rh, memory_order_acquire), fill = rt - rh;

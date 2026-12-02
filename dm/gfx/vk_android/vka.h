@@ -90,6 +90,9 @@ static inline int vka_compiler_thread(pthread_t *th, void *(*fn)(void *), void *
     return r ? pthread_create(th, NULL, fn, arg) : 0;
 }
 void vka_floor_span(uint64_t frame, uint64_t ns);   // vka_exec.c: a submission of frame ended ns after the frame began (the adaptive floor)
+void vka_floor_present(double period_s);            // vka_perf.c: present period of each frame (active budget detection)
+double vka_floor_budget_ms(void);                   // active frame budget in ms (shared by adaptive GPU floor and CPU affinity)
+int vka_perf_thermal_status(void);                  // vka_perf.c: cached AThermal_getCurrentThermalStatus (-1 if unavailable)
 void vka_floor_stats(char *b, size_t n);
 void vka_floor_commit(int counted);   // DM_VK_GPU_FLOOR_AUTO=2: a submission counted by vka_floor_tail_add handed to the queue / done
 void vka_floor_done(int counted);

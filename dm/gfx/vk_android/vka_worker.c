@@ -66,19 +66,62 @@ static void aff_set(pid_t tid, unsigned mask) {
     if (sched_setaffinity(tid, sizeof cs, &cs)) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("sched_setaffinity(%d, %#x): errno %d", (int)tid, mask, errno); }
 }
 static void aff_check(void) {
-    static unsigned r_was, a_was;
-    static int auto_done, topo_read;
+    static unsigned r_was, a_was, auto_cur;
+    static int auto_done, topo_read, prime_on, below_cnt;
     static vka_aff_masks topo;
+    static uint64_t last_f, prev_cpu;
+    static double cpu_win[30]; static int cpu_n, cpu_i;
     unsigned r = (unsigned)VKA_ENV("DM_VK_AFF_REPLAY", 0), a = (unsigned)VKA_ENV("DM_VK_AFF_ALL", 0);
     int auto_on = VKA_ENV("DM_VK_AFF_AUTO", 1);
     if (a != a_was) { a_was = a; if (a) { DIR *d = opendir("/proc/self/task"); struct dirent *e; int n = 0;
             while (d && (e = readdir(d))) if (e->d_name[0] != '.') { aff_set((pid_t)atoi(e->d_name), a); n++; }
             if (d) closedir(d); VLOG("DM_VK_AFF_ALL=%#x: %d threads", a, n); } }
     if (r != r_was) { r_was = r; if (r) { aff_set(0, r); VLOG("DM_VK_AFF_REPLAY=%#x", r); } }
-    if (!a && !r && auto_on && !auto_done && nxhost_adpf_state() < 0) {
-        if (!topo_read) { topo = vka_aff_topology(); topo_read = 1; }
-        auto_done = 1;
-        if (topo.replay) { aff_set(0, topo.replay); VLOG("DM_VK_AFF_AUTO: ADPF unavailable, replay thread pinned to CPU mask %#x", topo.replay); }
+    if (!a && !r && auto_on && nxhost_adpf_state() < 0) {
+        if (!auto_done) {
+            if (!topo_read) { topo = vka_aff_topology(); topo_read = 1; }
+            auto_done = 1;
+            if (topo.replay) {
+                aff_set(0, topo.replay); auto_cur = topo.replay;
+                VLOG("DM_VK_AFF_AUTO: ADPF unavailable, replay thread pinned to CPU mask %#x (mid %#x, prime %#x, little %#x)",
+                     topo.replay, topo.mid, topo.prime, topo.little);
+            }
+        }
+        // On 3-cluster SoCs where replay defaults to mid, expand to mid | prime when rolling replay CPU > 65% of budget,
+        // and drop back to mid after 60 consecutive frames below 45%.
+        if (topo.mid && topo.prime && topo.replay == topo.mid) {
+            uint64_t f = vka_frame();
+            if (f != last_f) {
+                uint64_t cur_cpu = atomic_load_explicit(&g_sub_cpu_all, memory_order_relaxed);
+                if (last_f && f > last_f) {
+                    double per_f_ms = (double)(cur_cpu - prev_cpu) / 1e6 / (double)(f - last_f);
+                    cpu_win[cpu_i++ % 30] = per_f_ms;
+                    if (cpu_n < 30) cpu_n++;
+                    if (cpu_n >= 20) {
+                        double sum = 0; for (int i = 0; i < cpu_n; i++) sum += cpu_win[i];
+                        double avg_ms = sum / (double)cpu_n, budget = vka_floor_budget_ms();
+                        if (!prime_on && avg_ms > budget * 0.65) {
+                            prime_on = 1; below_cnt = 0;
+                            if (auto_cur != topo.fast) {
+                                aff_set(0, topo.fast); auto_cur = topo.fast;
+                                VLOG("DM_VK_AFF_AUTO: replay CPU %.1f ms > 65%% of %.1f ms budget -> expanded to mask %#x", avg_ms, budget, topo.fast);
+                            }
+                        } else if (prime_on && avg_ms < budget * 0.45) {
+                            if (++below_cnt >= 60) {
+                                prime_on = 0; below_cnt = 0;
+                                if (auto_cur != topo.mid) {
+                                    aff_set(0, topo.mid); auto_cur = topo.mid;
+                                    VLOG("DM_VK_AFF_AUTO: replay CPU %.1f ms < 45%% of %.1f ms budget -> returned to mid mask %#x", avg_ms, budget, topo.mid);
+                                }
+                            }
+                        } else if (prime_on) {
+                            below_cnt = 0;
+                        }
+                    }
+                }
+                last_f = f; prev_cpu = cur_cpu;
+            }
+        }
     }
 }
 // ---------- Queue dependencies (vka_qsched.h), on the worker thread ----------
