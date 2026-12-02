@@ -573,20 +573,51 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     // Views in another format: only an 8-bit / BC / ASTC UNORM image as its sRGB twin (NVN sRGB formats are stored as UNORM, and UNORM textures have sRGB views; the
     // only reinterpretation DKB's level makes). A two-entry format list instead of a bare MUTABLE_FORMAT keeps Adreno's UBWC compression on the image; every other image
     // takes views of its own format only
-    // DM_VK_UBWC=0: every colour image MUTABLE_FORMAT without a list, as before (any view format; no UBWC on Adreno).
-    // Off by default on Turnip (driver_id 18): UBWC on colour images left neon pink/cyan/blue/black specks along TOTK's terrain seams on Adreno 650.
+    // DM_VK_UBWC=0: every colour image MUTABLE_FORMAT without a list (any view format; no UBWC on Adreno).
+    // DM_VK_UBWC=1: legacy format-list UBWC (sRGB twin + learned formats).
+    // DM_VK_UBWC=2: selective UBWC (no format list) — omit MUTABLE_FORMAT_BIT only for single-format, non-compressed,
+    //               non-storage, single-sample, GPU-only colour render targets with no sRGB/UNORM twin.
+    // Off (0) by default on Turnip (driver_id 18): format-list UBWC left neon specks along TOTK terrain seams on Adreno 650.
     int ubwc = VKA_ENV("DM_VK_UBWC", V.driver_id == VK_DRIVER_ID_MESA_TURNIP ? 0 : 1);   // live: images made from now on
     VkFormat alt = f->kind == 0 && srgb_twin(f->vk) != f->vk ? srgb_twin(f->vk) :
                    f->kind == 0 && raw_unorm_twin(f->vk) != f->vk ? raw_unorm_twin(f->vk) : VK_FORMAT_UNDEFINED;
     im->fl = (vkfl){0};
-    if (ubwc && f->kind <= 2) { VkFormat x[VKFL_MAX]; pthread_mutex_lock(&g_vlmu); im->fl.nx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE); pthread_mutex_unlock(&g_vlmu); for (int k = 0; k < im->fl.nx; k++) im->fl.x[k] = (uint32_t)x[k]; }   // learned view formats
-    if (ubwc) im->fl.alt = (uint32_t)alt; else im->fl.any = f->kind <= 2;
-    uint32_t fls[2 + VKFL_MAX]; int nfl = ubwc ? vkfl_entries(&im->fl, (uint32_t)f->vk, fls) : 0;   // (own format first, no UNDEFINED entry)
+    int nfl = 0;
+    uint32_t fls[2 + VKFL_MAX] = {0};
+    if (ubwc == 2 && f->kind <= 2) {
+        static _Atomic int ubwc2_logged;
+        static _Atomic uint64_t ubwc2_on, ubwc2_mut;
+        if (!atomic_exchange(&ubwc2_logged, 1))
+            VLOG("DM_VK_UBWC=2: selective UBWC enabled for single-format GPU-only colour render targets (no format lists)");
+        VkFormat x[VKFL_MAX];
+        pthread_mutex_lock(&g_vlmu);
+        int lnx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE);
+        pthread_mutex_unlock(&g_vlmu);
+        int gpu_only = g_zwant && !res && !(d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET));
+        int ok = vkfl_ubwc2_ok(1, gpu_only, compressed(f), (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0,
+                               (u & VK_IMAGE_USAGE_STORAGE_BIT) != 0 || (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0,
+                               alt != VK_FORMAT_UNDEFINED, im->samples, lnx);
+        if (ok) {
+            uint64_t n_on = atomic_fetch_add_explicit(&ubwc2_on, 1, memory_order_relaxed) + 1;
+            if ((n_on >= 8 && !(n_on & (n_on - 1))) || !(n_on % 256))
+                VLOG("DM_VK_UBWC=2: %llu colour targets with UBWC, %llu stayed mutable",
+                     (unsigned long long)n_on, (unsigned long long)atomic_load_explicit(&ubwc2_mut, memory_order_relaxed));
+        } else {
+            im->fl.any = 1;
+            atomic_fetch_add_explicit(&ubwc2_mut, 1, memory_order_relaxed);
+        }
+    } else if (ubwc == 1) {
+        if (f->kind <= 2) { VkFormat x[VKFL_MAX]; pthread_mutex_lock(&g_vlmu); im->fl.nx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE); pthread_mutex_unlock(&g_vlmu); for (int k = 0; k < im->fl.nx; k++) im->fl.x[k] = (uint32_t)x[k]; }   // learned view formats
+        im->fl.alt = (uint32_t)alt;
+        nfl = vkfl_entries(&im->fl, (uint32_t)f->vk, fls);   // (own format first, no UNDEFINED entry)
+    } else {
+        im->fl.any = f->kind <= 2;
+    }
     VkImageFormatListCreateInfo fli = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .viewFormatCount = (uint32_t)nfl, .pViewFormats = (const VkFormat *)fls};
     VkImageCreateFlags fl = nfl || im->fl.any ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
     // A texture with image intent whose own format has no storage use (RGB9E5, R11G11B10 on some drivers) but a listed view format has (R32_UINT): storage use through
     // that view (EXTENDED_USAGE); views in formats without it leave storage out (vka_view)
-    if (!(u & VK_IMAGE_USAGE_STORAGE_BIT) && (d->flags & NVN_TEXTURE_FLAGS_IMAGE) && ubwc && f->kind <= 2)
+    if (!(u & VK_IMAGE_USAGE_STORAGE_BIT) && (d->flags & NVN_TEXTURE_FLAGS_IMAGE) && ubwc == 1 && f->kind <= 2)
         for (int k = 0; k < im->fl.nx; k++) if (feats((VkFormat)im->fl.x[k]) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) { u |= VK_IMAGE_USAGE_STORAGE_BIT; fl |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT; break; }
     if (!res && !is3d && !is1d && im->w == im->h && im->layers >= 6 && im->layers % 6 == 0 && im->samples == 1) fl |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     uint32_t rtw = 0, rth = 0, rtd = 0; int ntl = res ? nvn_tex_sparse_tiles(d, &rtw, &rth, &rtd) : 0;

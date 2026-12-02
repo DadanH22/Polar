@@ -39,4 +39,12 @@ enum { VKFL_USAGE_STORAGE = 0x8, VKFL_FEAT_STORAGE_IMAGE = 0x2 };
 static inline uint32_t vkfl_view_usage(uint32_t img_usage, uint32_t view_feats) {
     return view_feats & VKFL_FEAT_STORAGE_IMAGE ? img_usage : img_usage & ~(uint32_t)VKFL_USAGE_STORAGE;
 }
+// Selective UBWC (DM_VK_UBWC=2): omit MUTABLE_FORMAT_BIT (no format list) ONLY for single-format,
+// non-compressed, non-storage, single-sample, GPU-only colour render targets with no sRGB/UNORM twin
+// and no learned cross-format view aliases.
+static inline int vkfl_ubwc2_ok(int is_color, int gpu_only, int compressed, int has_color_att,
+                                int has_storage, int has_twin, uint32_t samples, int learned_nx) {
+    return is_color && gpu_only && !compressed && has_color_att && !has_storage && !has_twin &&
+           samples == 1 && learned_nx == 0;
+}
 #endif

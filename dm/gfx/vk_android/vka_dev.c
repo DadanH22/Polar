@@ -1508,7 +1508,7 @@ static void floor_tail_adapt(uint64_t f) {
                 next = 1;
                 if (released_f && f - released_f < 60) {
                     hold_until = f + backoff;
-                    backoff = backoff * 2 > 4800 ? 4800 : backoff * 2;
+                    backoff = backoff * 2 > 300 ? 300 : backoff * 2;
                     released_f = 0;
                 }
             }

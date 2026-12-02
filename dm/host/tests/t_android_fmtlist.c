@@ -45,6 +45,15 @@ int main(void) {
     CHECK(vkfl_view_usage(u, F_SAMPLED) == (XFER | SAMPLED | COLOR), "RGB9E5 view of its own image (no storage feature): storage left out");
     CHECK(vkfl_view_usage(u, F_SAMPLED | F_COLOR) == (XFER | SAMPLED | COLOR), "sRGB twin view: storage left out");
     CHECK(vkfl_view_usage(XFER | SAMPLED, F_STORAGE) == (XFER | SAMPLED), "an image without storage: no storage added");
+    // DM_VK_UBWC=2 selective eligibility: only GPU-only, non-compressed, non-storage, 1x, twinless, unlearned colour render targets
+    CHECK(vkfl_ubwc2_ok(1, 1, 0, 1, 0, 0, 1, 0), "UBWC=2: GPU-only single-format HDR/colour RT qualifies");
+    CHECK(!vkfl_ubwc2_ok(1, 0, 0, 1, 0, 0, 1, 0), "UBWC=2: CPU-uploaded texture excluded");
+    CHECK(!vkfl_ubwc2_ok(1, 1, 1, 1, 0, 0, 1, 0), "UBWC=2: compressed texture excluded");
+    CHECK(!vkfl_ubwc2_ok(1, 1, 0, 0, 0, 0, 1, 0), "UBWC=2: non-color-attachment excluded");
+    CHECK(!vkfl_ubwc2_ok(1, 1, 0, 1, 1, 0, 1, 0), "UBWC=2: storage image excluded");
+    CHECK(!vkfl_ubwc2_ok(1, 1, 0, 1, 0, 1, 1, 0), "UBWC=2: format with sRGB/UNORM twin excluded");
+    CHECK(!vkfl_ubwc2_ok(1, 1, 0, 1, 0, 0, 4, 0), "UBWC=2: MSAA target excluded");
+    CHECK(!vkfl_ubwc2_ok(1, 1, 0, 1, 0, 0, 1, 1), "UBWC=2: format with learned cross-format view excluded");
     printf("t_android_fmtlist: %s\n", fails ? "FAILED" : "ok");
     return fails != 0;
 }
