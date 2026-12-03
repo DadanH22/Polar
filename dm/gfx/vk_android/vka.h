@@ -332,6 +332,7 @@ typedef struct vka_img {
     uint64_t hash;           // DM_VK_NANSCAN: a hash of the storage at the last upload (vka_tex_id_check)
     uint64_t gw_seen; int from_mem; uint64_t head, up_fence; uint8_t *snap;   // head, up_fence: DM_VK_NANSCAN's storage watch   // the newest GPU write into guest memory its last upload included (vka_tex.c gw_t); content from guest storage (ST_TRACK / ST_FILL)
     uint8_t *last_mem, *last_lin; uint32_t last_mem_sz, last_lin_sz;   // DM_VK_TEX_UNCHANGED_SKIP: exact last-uploaded bytes for <=64 KiB pure CPU-uploaded textures (memcmp skip)
+    uint8_t hot_dyn, hot_streak; uint16_t hot_quiet; uint64_t hot_last_fr, hot_hash;   // DM_VK_TEX_HOT_PROMOTE/DEMOTE: polling hot textures without mprotect fault storms
     // In a sparse virtual pool (hle_nvn.c nvn_sparse_*): the storage is read through the pool's 4 KB page table, never at mem (unmapped pages there are inaccessible);
     // vtrack = re-uploaded when a mapping in its range or a physical page behind it changes, vgen = the page table's generation at the last upload
     const void *vpool; int vtrack; uint64_t vgen;
