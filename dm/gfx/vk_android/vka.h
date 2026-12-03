@@ -111,6 +111,7 @@ typedef struct {
     int cal_ts;                                     // VK_KHR / EXT_calibrated_timestamps: GPU timestamps can be put on the host clock (vka_exec.c DM_VK_TSCAL)
     int has_store_op_none;                          // VK_KHR_load_store_op_none or VK_EXT_load_store_op_none: VK_ATTACHMENT_STORE_OP_NONE for read-only depth/stencil
     int has_format_list;                            // Vulkan 1.2+ core or VK_KHR_image_format_list: VkImageFormatListCreateInfo supported
+    int cond_render;                                // VK_EXT_conditional_rendering: GPU-side conditional rendering
     void *perf_hint;                                // vkQueueSetPerfHintQCOM (VK_QCOM_queue_perf_hint), NULL without it: vka_gpu_floor
     // The draw path's device facts: push descriptors (and how many a set may hold), vertex input dynamic state, robustness2's null descriptors, 8-bit indices,
     // instance-rate divisors, logic operations, dual-source blending, geometry and tessellation stages, depth clamp, fill mode lines, wide lines
@@ -734,6 +735,7 @@ void vka_enc_sync(void);                    // every deferred call made (a direc
 int vka_enc_on(void);
 int vka_enc_call(void (*fn)(const void *), const void *arg, size_t n);   // fn on the encoder thread in order (1), or 0: encoder off
 int vka_enc_query(VkCommandBuffer cb, VkQueryPool pool, void *fn, uint32_t q, uint32_t flags);   // vkCmdBeginQuery (flags != UINT32_MAX) / vkCmdEndQuery (flags == UINT32_MAX) on encoder thread
+int vka_enc_cond_render(VkCommandBuffer cb, void *fn, VkBuffer buf, VkDeviceSize off, uint32_t flags, int end);   // vkCmdBeginConditionalRenderingEXT / vkCmdEndConditionalRenderingEXT on encoder thread
 void vka_enc_switch(VkCommandBuffer cb);    // recording goes on in cb (queued reset / begin)
 void vka_enc_stats(char *b, size_t n, double frames);   // the replay statistics' line (empty when unused)
 int vka_nan_split(vka_img *const *ims, int n);
@@ -770,6 +772,9 @@ void vka_draw_stats(uint64_t *draws, uint64_t *skipped, uint64_t *dispatches, ui
 void vka_draw_run_break(void);   // an instanced run (DM_VK_INSTANCE) is not extended past this point (an occlusion query boundary)
 void vka_oq_draw(void);          // vka_exec.c Occlusion queries: a draw about to be recorded in the open pass (begins a query while counting)
 void vka_oq_pass_end(void);      // the open pass ends, or a clear is recorded inside it: its query ends
+void vka_cr_pass_begin(void);    // open GPU conditional rendering inside the active render pass if active
+void vka_cr_pass_end(void);      // close GPU conditional rendering before ending the render pass
+void vka_cr_after_pass(void);    // batch-copy newly recorded occlusion queries into conditional render buffer outside pass
 int vka_is_ndve_key(uint64_t k);
 
 // ---------- Present (vka_present.c) ----------

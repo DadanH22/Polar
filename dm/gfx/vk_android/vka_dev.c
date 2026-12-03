@@ -238,6 +238,8 @@ static int init_once(void) {
     int has_fl_ext = has_ext(de, nde, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
     if (V.props.apiVersion < VK_API_VERSION_1_2 && has_fl_ext) dext[ndext++] = VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME;
     V.has_format_list = (V.props.apiVersion >= VK_API_VERSION_1_2) || has_fl_ext;
+    int x_cr = has_ext(de, nde, VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
+    if (x_cr) dext[ndext++] = VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME;
     free(de);
 
     // Every feature the device has, but robustness and capture-replay (they cost and nothing needs them); the shader side takes what it needs from the same device
@@ -253,11 +255,12 @@ static int init_once(void) {
     VkPhysicalDeviceFaultFeaturesEXT ffault = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
     VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT ffbl = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
     VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT ffbd = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceConditionalRenderingFeaturesEXT fcr = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
     void *chain = placed ? &fmp : NULL;
 #define LINK(on, st) if (on) { (st).pNext = chain; chain = &(st); }
     struct { VkStructureType sType; void *pNext; VkBool32 queuePerfHint; } fph = {(VkStructureType)1000302001};   // VkPhysicalDeviceQueuePerfHintFeaturesQCOM (not in the NDK's headers yet)
     LINK(x_vin, fvin) LINK(x_rob, frob) LINK(x_i8, fi8) LINK(x_div, fdiv) LINK(x_ph, fph) LINK(x_gpl, fgpl) LINK(x_eds2, feds2) LINK(x_eds3, feds3) LINK(x_mesh, fmesh) LINK(x_fault, ffault)
-    LINK(x_fbl, ffbl) LINK(x_fbl, ffbd)
+    LINK(x_fbl, ffbl) LINK(x_fbl, ffbd) LINK(x_cr, fcr)
 #undef LINK
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = chain};
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13};
@@ -296,7 +299,9 @@ static int init_once(void) {
     V.minmax = f12.samplerFilterMinmax;   // (enabled with the rest of f12)
     V.bda = f12.bufferDeviceAddress; V.uab = f12.descriptorBindingSampledImageUpdateAfterBind && f12.descriptorBindingPartiallyBound && f12.runtimeDescriptorArray;
     V.placed = placed && fmp.memoryMapPlaced; V.placed_range = placed && fmp.memoryMapRangePlaced; V.unmap_reserve = placed && fmp.memoryUnmapReserve;
+    fcr.inheritedConditionalRendering = VK_FALSE;
     V.fb_loop = x_fbl && ffbl.attachmentFeedbackLoopLayout && ffbd.attachmentFeedbackLoopDynamicState;
+    V.cond_render = x_cr && fcr.conditionalRendering;
     float prio = 1.f;
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = V.qf, .queueCount = 1, .pQueuePriorities = &prio};
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = ndext, .ppEnabledExtensionNames = dext};
@@ -309,6 +314,7 @@ static int init_once(void) {
     VLOG("attachment feedback loops: %s", V.fb_loop ? "on (VK_EXT_attachment_feedback_loop_dynamic_state)" : "off (DM_VK_FB_LOOP=0 off)");
     VLOG("load/store op none: %s", x_lsn ? x_lsn : "not on this device");
     VLOG("image format list: %s", V.has_format_list ? (V.props.apiVersion >= VK_API_VERSION_1_2 ? "core (Vulkan 1.2+)" : "VK_KHR_image_format_list") : "not on this device");
+    VLOG("conditional rendering: %s", V.cond_render ? "on (VK_EXT_conditional_rendering; DM_VK_CONDITIONAL_RENDER=0 off)" : "not on this device");
     fp_wrap_compiles();
     {
         uint32_t m = 0;

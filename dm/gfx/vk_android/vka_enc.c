@@ -39,7 +39,7 @@ int nxhost_adpf_state(void);
     X(vkCmdPushDescriptorSetKHR) X(vkCmdSetVertexInputEXT) X(vkCmdPushConstants) X(vkCmdDrawMeshTasksEXT) X(vkCmdDrawMeshTasksIndirectEXT) \
     X(vkCmdDrawIndirectCount) X(vkCmdDrawIndexedIndirectCount) X(vkCmdSetAttachmentFeedbackLoopEnableEXT)
 #define ENC_ID(f) E_##f,
-enum { E_WRAP = 0, E_CALL, E_QUERY, ENC_FNS(ENC_ID) E_N };
+enum { E_WRAP = 0, E_CALL, E_QUERY, E_COND_RENDER, ENC_FNS(ENC_ID) E_N };
 #define ENC_REAL(f) PFN_##f f;
 static struct { ENC_FNS(ENC_REAL) } R;   // the driver's entry points
 
@@ -155,6 +155,7 @@ typedef struct { CB_FIELD uint32_t nb, na; const VkVertexInputBindingDescription
 typedef struct { CB_FIELD VkPipelineLayout l; VkShaderStageFlags st; uint32_t o, n; const void *p; } r_pc;
 typedef struct { CB_FIELD void (*fn)(const void *); } r_call;   // a function of the replay's own, made in order with the calls (its argument bytes follow)
 typedef struct { CB_FIELD VkQueryPool pool; void *fn; uint32_t q, flags; } r_query;   // vkCmdBeginQuery (flags != UINT32_MAX) / vkCmdEndQuery (flags == UINT32_MAX)
+typedef struct { CB_FIELD void *fn; VkBuffer buf; VkDeviceSize off; uint32_t flags, end; } r_cr;   // vkCmdBeginConditionalRenderingEXT / vkCmdEndConditionalRenderingEXT
 
 static inline int mine(VkCommandBuffer cb) { return cb && cb == atomic_load_explicit(&g_ecb, memory_order_relaxed); }
 static inline uint8_t *cpy(uint8_t **at, const void *src, size_t n) { uint8_t *d = *at; if (n) memcpy(d, src, n); *at += A8(n); return d; }
@@ -451,6 +452,11 @@ static void run(const hdr *h) {
     case E_vkCmdSetColorWriteMaskEXT: { C(r_eds3_arr); R.vkCmdSetColorWriteMaskEXT(r->cb, r->first, r->n, r->p); break; }
     case E_CALL: { C(r_call); r->fn((const uint8_t *)r + A8(sizeof *r)); break; }
     case E_QUERY: { C(r_query); if (r->flags == UINT32_MAX) ((PFN_vkCmdEndQuery)r->fn)(r->cb, r->pool, r->q); else ((PFN_vkCmdBeginQuery)r->fn)(r->cb, r->pool, r->q, r->flags); break; }
+    case E_COND_RENDER: { C(r_cr);
+        if (r->end) ((PFN_vkCmdEndConditionalRenderingEXT)r->fn)(r->cb);
+        else { VkConditionalRenderingBeginInfoEXT bi = {VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT, NULL, r->buf, r->off, r->flags};
+               ((PFN_vkCmdBeginConditionalRenderingEXT)r->fn)(r->cb, &bi); }
+        break; }
     default: break;
     }
     #undef C
@@ -582,6 +588,11 @@ int vka_enc_query(VkCommandBuffer cb, VkQueryPool pool, void *fn, uint32_t q, ui
     BEGIN(r_query, E_QUERY, 0); r->pool = pool; r->fn = fn; r->q = q; r->flags = flags; END();
     return 1;
 }
+int vka_enc_cond_render(VkCommandBuffer cb, void *fn, VkBuffer buf, VkDeviceSize off, uint32_t flags, int end) {
+    if (!mine(cb)) return 0;
+    BEGIN(r_cr, E_COND_RENDER, 0); r->fn = fn; r->buf = buf; r->off = off; r->flags = flags; r->end = (uint32_t)end; END();
+    return 1;
+}
 // The replay thread goes on in another command buffer (a part of the submission, vka_exec.c chunk) whose reset and begin it queued with vka_enc_call
 void vka_enc_switch(VkCommandBuffer cb) { atomic_store(&g_ecb, cb); flush_pub(); }   // (the part's submit handed over at once)
 // The pace line's view of the encoder: per frame, the time of each kind of call (from the timed sample) and their counts, since the last reading
@@ -598,7 +609,7 @@ void vka_enc_pace(char *b, size_t n, double frames) {
               : i == E_vkCmdBindPipeline ? G_PIPE : i == E_vkCmdBindVertexBuffers2 || i == E_vkCmdBindIndexBuffer || i == E_vkCmdSetVertexInputEXT ? G_VTX
               : i == E_vkCmdBindDescriptorSets || i == E_vkCmdPushConstants ? G_SETS
               : i == E_vkCmdBeginRendering || i == E_vkCmdEndRendering || i == E_vkCmdBeginRenderPass || i == E_vkCmdEndRenderPass || i == E_vkCmdClearAttachments ? G_PASS
-              : i == E_vkCmdPipelineBarrier ? G_BAR : i == E_vkCmdDispatch || i == E_vkCmdDispatchBase || i == E_vkCmdDispatchIndirect ? G_DISP : i == E_QUERY ? G_QUERY : i == E_CALL ? G_OWN
+              : i == E_vkCmdPipelineBarrier ? G_BAR : i == E_vkCmdDispatch || i == E_vkCmdDispatchBase || i == E_vkCmdDispatchIndirect ? G_DISP : (i == E_QUERY || i == E_COND_RENDER) ? G_QUERY : i == E_CALL ? G_OWN
               : i >= E_vkCmdCopyBuffer && i <= E_vkCmdClearDepthStencilImage ? G_COPY : G_STATE;
         cnt[g] += (double)dn;
         if (dtn) ms[g] += (double)dt / (double)dtn * (double)dn / (double)f * 1e3;   // the timed calls' mean, times every call of the kind
