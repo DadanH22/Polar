@@ -686,11 +686,14 @@ int vka_pass_throttle_skip(uint64_t serial); // DM_VK_PASS_THROTTLE=<hex>:<N>: 1
 void vka_rp_zstats(char *b, size_t n);   // DM_VK_PARTLOG: the depth state of the part's draws into depth targets, then reset (vka_draw.c)
 void vka_rp_note_ts(void);                 // a timestamp recorded (inside the open pass or not: counted when one is open)
 typedef struct {
-    uint8_t store_dc_color;   // bit i: colour target i discarded before next read -> STORE_OP_DONT_CARE
+    uint8_t store_dc_color;   // bit i: colour target i discarded/overwritten before next read -> STORE_OP_DONT_CARE
     uint8_t store_dc_ds;      // bit 0: depth, bit 1: stencil -> STORE_OP_DONT_CARE
     uint8_t ds_ro_ok;         // 1 when bounded pass look-ahead saw the full pass cleanly without mid-pass split/unknown ops
     uint8_t d_wrote;          // 1 if any draw/clear in the pass writes depth
     uint8_t s_wrote;          // 1 if any draw/clear in the pass writes stencil
+    uint8_t d_read;           // 1 if any draw in the pass enables depth test
+    uint8_t s_read;           // 1 if any draw in the pass enables stencil test
+    uint8_t c_wrote;          // bit i: 1 if any draw (with non-zero write mask) or clear in the pass writes colour target i
 } vka_pass_hints;
 void vka_rp_set_hints(const vka_pass_hints *h);
 void vka_rp_discard_color(const tex_t *t);

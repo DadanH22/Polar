@@ -29,11 +29,11 @@ static int g_prof_all, g_prof_every;   // DM_VK_PROF: every draw timed; the pace
 static int g_vin_skip = 1;             // DM_VK_VIN_SKIP (vin_build_kept)
 static int g_inst_on;   // DM_VK_INSTANCE (the instanced runs below)
 static int g_push_dedup = 1, g_push_delta = 1, g_tex_retype = 1, g_fout_retype = 1, g_shader_stats;
-static int g_ub_defer = 1, g_bc_rt = 1, g_rp_area = 1, g_lrz_touch, g_bar_keep = 1, g_xp_scissor, g_img_retype = 1, g_class_log, g_walk_memo = 1, g_write_memo = 1, g_ubo_split = 1, g_discard_ops = 1, g_ds_store_none = 1, g_rd_gw = 1;
+static int g_ub_defer = 1, g_bc_rt = 1, g_rp_area = 1, g_lrz_touch, g_bar_keep = 1, g_xp_scissor, g_img_retype = 1, g_class_log, g_walk_memo = 1, g_write_memo = 1, g_ubo_split = 1, g_discard_ops = 1, g_ds_store_none = 1, g_tbdr_load_dc_en = 1, g_tbdr_store_dc_en = 1, g_tbdr_clear_promote = 1, g_rd_gw = 1;
 enum { NDISC = 32 };
 static struct { uint64_t serial; uint8_t mask; } g_disc[NDISC];   // bit 0: colour/depth discarded, bit 1: stencil discarded
 static vka_pass_hints g_pass_hints;
-static uint64_t g_tbdr_load_dc, g_tbdr_store_dc, g_tbdr_ds_none;
+static uint64_t g_tbdr_load_dc, g_tbdr_store_dc, g_tbdr_ds_none, g_tbdr_load_clear, g_tbdr_color_none;
 #define VKA_STORE_OP_NONE ((VkAttachmentStoreOp)1000301000)
 static void disc_set(uint64_t serial, uint8_t mask) {
     if (!serial || !mask) return;
@@ -64,11 +64,12 @@ void vka_rp_discard_color(const tex_t *t) { if (g_discard_ops && t && t->serial)
 void vka_rp_discard_ds(const tex_t *t) { if (g_discard_ops && t && t->serial) disc_set(t->serial, 3); }
 void vka_rp_set_hints(const vka_pass_hints *h) { if (h) g_pass_hints = *h; else memset(&g_pass_hints, 0, sizeof g_pass_hints); }
 void vka_rp_tbdr_stats(char *b, size_t n, double frames) {
-    static uint64_t l0, s0, d0;
-    uint64_t dl = g_tbdr_load_dc - l0, ds = g_tbdr_store_dc - s0, dn = g_tbdr_ds_none - d0;
-    l0 = g_tbdr_load_dc; s0 = g_tbdr_store_dc; d0 = g_tbdr_ds_none;
-    if (frames <= 0 || !(dl + ds + dn)) { if (n) b[0] = 0; return; }
-    snprintf(b, n, "TBDR load/store opts per frame: load_dont_care %.1f, store_dont_care %.1f, ds_store_none %.1f", dl / frames, ds / frames, dn / frames);
+    static uint64_t l0, s0, d0, c0, cn0;
+    uint64_t dl = g_tbdr_load_dc - l0, ds = g_tbdr_store_dc - s0, dn = g_tbdr_ds_none - d0, dc = g_tbdr_load_clear - c0, dcn = g_tbdr_color_none - cn0;
+    l0 = g_tbdr_load_dc; s0 = g_tbdr_store_dc; d0 = g_tbdr_ds_none; c0 = g_tbdr_load_clear; cn0 = g_tbdr_color_none;
+    if (frames <= 0 || !(dl + ds + dn + dc + dcn)) { if (n) b[0] = 0; return; }
+    snprintf(b, n, "TBDR load/store opts per frame: load_clear %.1f, load_dont_care %.1f, store_dont_care %.1f, ds_store_none %.1f, color_store_none %.1f",
+             dc / frames, dl / frames, ds / frames, dn / frames, dcn / frames);
 }
 static int g_sb_peek_on = -1, g_ub_peek_on = -1, g_tex_peek_on = -1;
 static uint64_t g_ub_gen, g_sub_id;
@@ -534,6 +535,9 @@ void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
     g_ubo_split = VKA_ENV("DM_VK_UBO_SPLIT", 1);
     g_discard_ops = VKA_ENV("DM_VK_DISCARD_OPS", 1);
     g_ds_store_none = VKA_ENV("DM_VK_DS_STORE_NONE", 1);
+    g_tbdr_load_dc_en = VKA_ENV("DM_VK_TBDR_LOAD_DC", 1);
+    g_tbdr_store_dc_en = VKA_ENV("DM_VK_TBDR_STORE_DC", 1);
+    g_tbdr_clear_promote = VKA_ENV("DM_VK_TBDR_CLEAR_PROMOTE", 1);
     g_rd_gw = VKA_ENV("DM_VK_RD_GW", 1);
     { int e = VKA_ENV("DM_VK_DRAW", -1); g_draws_env = e > 0 ? 1 : e; }
     vka_texu_elem = VKA_ENV("DM_VK_TEXU_ELEM", 1);   // see vka_bind.h (live, A/B)
@@ -1100,10 +1104,28 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         VkExtent2D e = ci >= 0 ? (ci < 8 ? R.cext[ci] : (VkExtent2D){0, 0}) : R.dext;
         int whole = att && !c->rc.offset.x && !c->rc.offset.y && c->rc.extent.width == w && c->rc.extent.height == h && e.width == w && e.height == h;
         int inarea = att && (uint32_t)c->rc.offset.x + c->rc.extent.width <= w && (uint32_t)c->rc.offset.y + c->rc.extent.height <= h;
-        if (whole && !nlate) {   // (after a late one it would come first: late too)
-            if (ci >= 0) { ca[ci].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[ci].clearValue = c->in; }
-            else { if (c->asp & VK_IMAGE_ASPECT_DEPTH_BIT) { da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.clearValue.depthStencil.depth = c->in.depthStencil.depth; }
-                   if (c->asp & VK_IMAGE_ASPECT_STENCIL_BIT) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil.stencil = c->in.depthStencil.stencil; } }
+        if (whole && (!nlate || g_tbdr_clear_promote)) {
+            if (nlate) {
+                int j = 0;
+                for (int m = 0; m < nlate; m++) {
+                    if (late[m]->ci == ci && (ci >= 0 || (late[m]->asp & ~c->asp) == 0)) continue;
+                    late[j++] = late[m];
+                }
+                nlate = j;
+            }
+            if (ci >= 0) {
+                if (ca[ci].loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR) g_tbdr_load_clear++;
+                ca[ci].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[ci].clearValue = c->in;
+            } else {
+                if (c->asp & VK_IMAGE_ASPECT_DEPTH_BIT) {
+                    if (da.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR) g_tbdr_load_clear++;
+                    da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.clearValue.depthStencil.depth = c->in.depthStencil.depth;
+                }
+                if (c->asp & VK_IMAGE_ASPECT_STENCIL_BIT) {
+                    if (sa.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR) g_tbdr_load_clear++;
+                    sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil.stencil = c->in.depthStencil.stencil;
+                }
+            }
         } else if (inarea) late[nlate++] = c;
         else vka_clear_outside(c);
     }
@@ -1112,20 +1134,27 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         vka_pass_hints ph = g_pass_hints;
         memset(&g_pass_hints, 0, sizeof g_pass_hints);
         int classic = vka_classic_rp();
-        int late_d = 0, late_s = 0;
+        int late_d = 0, late_s = 0; uint8_t late_c = 0;
         for (int k = 0; k < nlate; k++) {
-            if (late[k]->asp & VK_IMAGE_ASPECT_DEPTH_BIT) late_d = 1;
-            if (late[k]->asp & VK_IMAGE_ASPECT_STENCIL_BIT) late_s = 1;
+            if (late[k]->ci >= 0 && late[k]->ci < 8) late_c |= (uint8_t)(1u << late[k]->ci);
+            else {
+                if (late[k]->asp & VK_IMAGE_ASPECT_DEPTH_BIT) late_d = 1;
+                if (late[k]->asp & VK_IMAGE_ASPECT_STENCIL_BIT) late_s = 1;
+            }
         }
         if (!classic && !R.area_cut) {
             for (int i = 0; i < n; i++) {
                 if (!ca[i].imageView || !s_im[i] || s_im[i]->samples != 1 || s_im[i]->bc_alias || s_im[i]->bc_has_alias) continue;
                 if (R.cext[i].width != R.area.extent.width || R.cext[i].height != R.area.extent.height || R.cnl[i] != R.layers) continue;
+                int c_untouched = ph.ds_ro_ok && !(ph.c_wrote >> i & 1u) && !(late_c >> i & 1u);
                 if (g_discard_ops && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && has_rt && rt->color[i] && disc_take(rt->color[i]->serial, 1)) {
                     ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; g_tbdr_load_dc++;
                 }
-                if (g_discard_ops && (ph.store_dc_color >> i & 1u)) {
+                if ((g_discard_ops || g_tbdr_store_dc_en) && (ph.store_dc_color >> i & 1u)) {
                     ca[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; g_tbdr_store_dc++;
+                } else if (V.has_store_op_none && g_ds_store_none && c_untouched && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                    ca[i].storeOp = VKA_STORE_OP_NONE; g_tbdr_color_none++;
+                    if (g_tbdr_load_dc_en) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; g_tbdr_load_dc++; }
                 }
             }
             if ((dp || sp) && s_im[8] && s_im[8]->samples == 1 && R.dext.width == R.area.extent.width && R.dext.height == R.area.extent.height && R.dnl == R.layers) {
@@ -1133,20 +1162,22 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
                     if (g_discard_ops && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !late_d && has_rt && rt->depth && disc_take(rt->depth->serial, 1)) {
                         da.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; g_tbdr_load_dc++;
                     }
-                    if (g_discard_ops && (ph.store_dc_ds & 1u)) {
+                    if ((g_discard_ops || g_tbdr_store_dc_en) && (ph.store_dc_ds & 1u)) {
                         da.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; g_tbdr_store_dc++;
                     } else if (V.has_store_op_none && g_ds_store_none && ph.ds_ro_ok && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !late_d && !ph.d_wrote) {
                         da.storeOp = VKA_STORE_OP_NONE; g_tbdr_ds_none++;
+                        if (g_tbdr_load_dc_en && !ph.d_read) { da.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; g_tbdr_load_dc++; }
                     }
                 }
                 if (sp) {
                     if (g_discard_ops && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !late_s && has_rt && rt->depth && disc_take(rt->depth->serial, 2)) {
                         sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; g_tbdr_load_dc++;
                     }
-                    if (g_discard_ops && (ph.store_dc_ds & 2u)) {
+                    if ((g_discard_ops || g_tbdr_store_dc_en) && (ph.store_dc_ds & 2u)) {
                         sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; g_tbdr_store_dc++;
                     } else if (V.has_store_op_none && g_ds_store_none && ph.ds_ro_ok && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !late_s && !ph.s_wrote) {
                         sa.storeOp = VKA_STORE_OP_NONE; g_tbdr_ds_none++;
+                        if (g_tbdr_load_dc_en && !ph.s_read) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; g_tbdr_load_dc++; }
                     }
                 }
             }
@@ -1315,6 +1346,14 @@ int vka_rp_clear(const p_set_rt *rt, int has_rt, const vka_dstate *d, const vka_
     if (!R.on) {
         if (PC.n && (!rt_same(rt, has_rt, &PC.rt, 1) || PC.n == NPC)) pc_flush();
         if (!PC.n) PC.rt = *rt;
+        if (g_tbdr_clear_promote && c->whole) {
+            int j = 0;
+            for (int k = 0; k < PC.n; k++) {
+                if (PC.c[k].ci == c->ci && (c->ci >= 0 || (PC.c[k].asp & ~c->asp) == 0)) continue;
+                PC.c[j++] = PC.c[k];
+            }
+            PC.n = j;
+        }
         PC.c[PC.n++] = *c;
         return 1;
     }
