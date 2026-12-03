@@ -54,6 +54,17 @@ int main(void) {
     CHECK(!vkfl_ubwc2_ok(1, 1, 0, 1, 0, 1, 1, 0), "UBWC=2: format with sRGB/UNORM twin excluded");
     CHECK(!vkfl_ubwc2_ok(1, 1, 0, 1, 0, 0, 4, 0), "UBWC=2: MSAA target excluded");
     CHECK(!vkfl_ubwc2_ok(1, 1, 0, 1, 0, 0, 1, 1), "UBWC=2: format with learned cross-format view excluded");
+    // DM_VK_UBWC=2 format-list expansion (VK_KHR_image_format_list): Turnip-safe sRGB/UNORM twins get mode 2
+    enum { BGRA8 = 44, BGRA8_SRGB = 50, A2B10 = 64 };
+    CHECK(vkfl_ubwc2_mode(1, 1, 0, 1, 0, B10G11R11, 0, 1, 1, 0) == 1, "UBWC=2 mode: twinless target gets single-format UBWC (1)");
+    CHECK(vkfl_ubwc2_mode(1, 1, 0, 1, 0, RGBA8, RGBA8_SRGB, 1, 1, 0) == 2, "UBWC=2 mode: RGBA8 UNORM/SRGB with fmtlist gets mode 2");
+    CHECK(vkfl_ubwc2_mode(1, 1, 0, 1, 0, RGBA8_SRGB, RGBA8, 1, 1, 0) == 2, "UBWC=2 mode: RGBA8 SRGB/UNORM with fmtlist gets mode 2");
+    CHECK(vkfl_ubwc2_mode(1, 1, 0, 1, 0, BGRA8, BGRA8_SRGB, 1, 1, 0) == 2, "UBWC=2 mode: BGRA8 UNORM/SRGB with fmtlist gets mode 2");
+    CHECK(vkfl_ubwc2_mode(1, 1, 0, 1, 0, RGBA8, RGBA8_SRGB, 0, 1, 0) == 0, "UBWC=2 mode: RGBA8 without fmtlist stays mutable (0)");
+    CHECK(vkfl_ubwc2_mode(1, 1, 0, 1, 0, A2B10, R32_UINT, 1, 1, 0) == 0, "UBWC=2 mode: non-twin pair rejected (0)");
+    CHECK(vkfl_ubwc2_mode(1, 1, 0, 1, 1, RGBA8, RGBA8_SRGB, 1, 1, 0) == 0, "UBWC=2 mode: storage target rejected (0)");
+    CHECK(vkfl_ubwc2_mode(1, 1, 0, 1, 0, RGBA8, RGBA8_SRGB, 1, 4, 0) == 0, "UBWC=2 mode: MSAA target rejected (0)");
+    CHECK(vkfl_ubwc2_mode(1, 1, 0, 1, 0, RGBA8, RGBA8_SRGB, 1, 1, 1) == 0, "UBWC=2 mode: learned view target rejected (0)");
     printf("t_android_fmtlist: %s\n", fails ? "FAILED" : "ok");
     return fails != 0;
 }

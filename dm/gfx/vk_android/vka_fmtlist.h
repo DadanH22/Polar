@@ -39,9 +39,25 @@ enum { VKFL_USAGE_STORAGE = 0x8, VKFL_FEAT_STORAGE_IMAGE = 0x2 };
 static inline uint32_t vkfl_view_usage(uint32_t img_usage, uint32_t view_feats) {
     return view_feats & VKFL_FEAT_STORAGE_IMAGE ? img_usage : img_usage & ~(uint32_t)VKFL_USAGE_STORAGE;
 }
-// Selective UBWC (DM_VK_UBWC=2): omit MUTABLE_FORMAT_BIT (no format list) ONLY for single-format,
-// non-compressed, non-storage, single-sample, GPU-only colour render targets with no sRGB/UNORM twin
-// and no learned cross-format view aliases.
+// Turnip-safe UBWC-compatible linear/sRGB format pairs (same bit layout & UBWC metadata interpretation on Adreno 6xx/Turnip):
+// R8G8B8A8_UNORM (37) <-> R8G8B8A8_SRGB (43), B8G8R8A8_UNORM (44) <-> B8G8R8A8_SRGB (50).
+static inline int vkfl_ubwc2_twin_ok(uint32_t own, uint32_t alt) {
+    return (own == 37 && alt == 43) || (own == 43 && alt == 37) ||
+           (own == 44 && alt == 50) || (own == 50 && alt == 44);
+}
+// Selective UBWC mode (DM_VK_UBWC=2):
+// Returns 0 = stay mutable (fl.any=1, no UBWC),
+//         1 = single-format UBWC (no MUTABLE_FORMAT_BIT, no format list),
+//         2 = format-list UBWC (MUTABLE_FORMAT_BIT + {own, alt} VkImageFormatListCreateInfo).
+static inline int vkfl_ubwc2_mode(int is_color, int gpu_only, int compressed, int has_color_att,
+                                  int has_storage, uint32_t own, uint32_t alt, int has_fmtlist,
+                                  uint32_t samples, int learned_nx) {
+    if (!is_color || !gpu_only || compressed || !has_color_att || has_storage || samples != 1 || learned_nx != 0)
+        return 0;
+    if (!alt) return 1;
+    return has_fmtlist && vkfl_ubwc2_twin_ok(own, alt) ? 2 : 0;
+}
+// Single-format selective UBWC helper (kept for callers/tests expecting 1 only when twinless).
 static inline int vkfl_ubwc2_ok(int is_color, int gpu_only, int compressed, int has_color_att,
                                 int has_storage, int has_twin, uint32_t samples, int learned_nx) {
     return is_color && gpu_only && !compressed && has_color_att && !has_storage && !has_twin &&

@@ -234,6 +234,10 @@ static int init_once(void) {
     const char *x_lsn = has_ext(de, nde, "VK_KHR_load_store_op_none") ? "VK_KHR_load_store_op_none"
                       : has_ext(de, nde, "VK_EXT_load_store_op_none") ? "VK_EXT_load_store_op_none" : NULL;
     if (x_lsn) { dext[ndext++] = x_lsn; V.has_store_op_none = 1; }
+    // VK_KHR_image_format_list (core in Vulkan 1.2+): enables VkImageFormatListCreateInfo for UBWC-compatible format pairs
+    int has_fl_ext = has_ext(de, nde, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+    if (V.props.apiVersion < VK_API_VERSION_1_2 && has_fl_ext) dext[ndext++] = VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME;
+    V.has_format_list = (V.props.apiVersion >= VK_API_VERSION_1_2) || has_fl_ext;
     free(de);
 
     // Every feature the device has, but robustness and capture-replay (they cost and nothing needs them); the shader side takes what it needs from the same device
@@ -304,6 +308,7 @@ static int init_once(void) {
     if (V.fb_loop && !vk.vkCmdSetAttachmentFeedbackLoopEnableEXT) V.fb_loop = 0;
     VLOG("attachment feedback loops: %s", V.fb_loop ? "on (VK_EXT_attachment_feedback_loop_dynamic_state)" : "off (DM_VK_FB_LOOP=0 off)");
     VLOG("load/store op none: %s", x_lsn ? x_lsn : "not on this device");
+    VLOG("image format list: %s", V.has_format_list ? (V.props.apiVersion >= VK_API_VERSION_1_2 ? "core (Vulkan 1.2+)" : "VK_KHR_image_format_list") : "not on this device");
     fp_wrap_compiles();
     {
         uint32_t m = 0;

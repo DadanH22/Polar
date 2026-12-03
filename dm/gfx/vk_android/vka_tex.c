@@ -200,6 +200,9 @@ static uint64_t g_img_bytes;
 static uint64_t g_img_made_n, g_img_made_b, g_img_evict_n, g_img_evict_b;
 static vksoft_set g_soft_hard; static uint64_t g_soft_n, g_soft_bytes, g_soft_made, g_soft_whole;   // (under g_tmu) soft textures ("Soft textures" below): live, the storage bytes left out, made, made whole
 static int g_zwant;   // (under g_tmu) img_create_ may make a zero-shared image: vka_tex_get's new image whose content is ST_ZERO ("Zero-shared images" below)
+static int g_gpu_only_hint;   // (under g_tmu) preserves GPU-only status across img_own() and vka_tex_get() when zshare is skipped or upgraded
+static int g_force_mutable;   // (under g_tmu) force fl.any=1 when recreating an incompatible UBWC image as mutable fallback
+static _Atomic uint64_t g_ubwc2_single, g_ubwc2_fmtlist, g_ubwc2_mut, g_ubwc2_fallback;
 _Static_assert(VKF_POOL_CPU_NO_ACCESS == NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS && VKF_TARGET_2D == NVN_TEXTURE_TARGET_2D, "vka_famshare pool/target constants");
 _Static_assert(VKF_TEX_DISPLAY == NVN_TEXTURE_FLAGS_DISPLAY && VKF_TEX_VIDEO_DECODE == NVN_TEXTURE_FLAGS_VIDEO_DECODE && VKF_TEX_IMAGE == NVN_TEXTURE_FLAGS_IMAGE
                && VKF_TEX_COMPRESSIBLE == NVN_TEXTURE_FLAGS_COMPRESSIBLE && VKF_TEX_LINEAR == NVN_TEXTURE_FLAGS_LINEAR && VKF_TEX_SPARSE == NVN_TEXTURE_FLAGS_SPARSE
@@ -583,8 +586,9 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     // takes views of its own format only
     // DM_VK_UBWC=0: every colour image MUTABLE_FORMAT without a list (any view format; no UBWC on Adreno).
     // DM_VK_UBWC=1: legacy format-list UBWC (sRGB twin + learned formats).
-    // DM_VK_UBWC=2: selective UBWC (no format list) — omit MUTABLE_FORMAT_BIT only for single-format, non-compressed,
-    //               non-storage, single-sample, GPU-only colour render targets with no sRGB/UNORM twin.
+    // DM_VK_UBWC=2: selective UBWC — omit MUTABLE_FORMAT_BIT for single-format GPU-only colour targets, AND (when
+    //               VK_KHR_image_format_list / Vulkan 1.2+ is available and DM_VK_UBWC_FMTLIST=1) attach
+    //               VkImageFormatListCreateInfo for Turnip-safe sRGB/UNORM twins (RGBA8/BGRA8).
     // Off (0) by default on Turnip (driver_id 18): format-list UBWC left neon specks along TOTK terrain seams on Adreno 650.
     int ubwc = VKA_ENV("DM_VK_UBWC", V.driver_id == VK_DRIVER_ID_MESA_TURNIP ? 0 : 1);   // live: images made from now on
     VkFormat alt = f->kind == 0 && srgb_twin(f->vk) != f->vk ? srgb_twin(f->vk) :
@@ -594,25 +598,42 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     uint32_t fls[2 + VKFL_MAX] = {0};
     if (ubwc == 2 && f->kind <= 2) {
         static _Atomic int ubwc2_logged;
-        static _Atomic uint64_t ubwc2_on, ubwc2_mut;
+        int fl_on = V.has_format_list && VKA_ENV("DM_VK_UBWC_FMTLIST", 1) != 0;
         if (!atomic_exchange(&ubwc2_logged, 1))
-            VLOG("DM_VK_UBWC=2: selective UBWC enabled for single-format GPU-only colour render targets (no format lists)");
+            VLOG("DM_VK_UBWC=2: selective UBWC enabled for GPU-only colour render targets (%s)",
+                 fl_on ? "single-format + VK_KHR_image_format_list sRGB/UNORM twins" : "single-format only, no format lists");
         VkFormat x[VKFL_MAX];
         pthread_mutex_lock(&g_vlmu);
         int lnx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE);
         pthread_mutex_unlock(&g_vlmu);
-        int gpu_only = g_zwant && !res && !(d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET));
-        int ok = vkfl_ubwc2_ok(1, gpu_only, compressed(f), (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0,
-                               (u & VK_IMAGE_USAGE_STORAGE_BIT) != 0 || (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0,
-                               alt != VK_FORMAT_UNDEFINED, im->samples, lnx);
-        if (ok) {
-            uint64_t n_on = atomic_fetch_add_explicit(&ubwc2_on, 1, memory_order_relaxed) + 1;
+        int gpu_only = (g_zwant || g_gpu_only_hint) && !res && !(d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET));
+        int umode = g_force_mutable ? 0 :
+                    vkfl_ubwc2_mode(1, gpu_only, compressed(f), (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0,
+                                    (u & VK_IMAGE_USAGE_STORAGE_BIT) != 0 || (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0,
+                                    (uint32_t)f->vk, (uint32_t)alt, fl_on, im->samples, lnx);
+        if (umode == 1) {
+            uint64_t n_s = atomic_fetch_add_explicit(&g_ubwc2_single, 1, memory_order_relaxed) + 1;
+            uint64_t n_fl = atomic_load_explicit(&g_ubwc2_fmtlist, memory_order_relaxed);
+            uint64_t n_on = n_s + n_fl;
             if ((n_on >= 8 && !(n_on & (n_on - 1))) || !(n_on % 256))
-                VLOG("DM_VK_UBWC=2: %llu colour targets with UBWC, %llu stayed mutable",
-                     (unsigned long long)n_on, (unsigned long long)atomic_load_explicit(&ubwc2_mut, memory_order_relaxed));
+                VLOG("DM_VK_UBWC=2: %llu colour targets with UBWC (%llu single-format, %llu via format-list), %llu stayed mutable, %llu fallbacks",
+                     (unsigned long long)n_on, (unsigned long long)n_s, (unsigned long long)n_fl,
+                     (unsigned long long)atomic_load_explicit(&g_ubwc2_mut, memory_order_relaxed),
+                     (unsigned long long)atomic_load_explicit(&g_ubwc2_fallback, memory_order_relaxed));
+        } else if (umode == 2) {
+            im->fl.alt = (uint32_t)alt;
+            nfl = vkfl_entries(&im->fl, (uint32_t)f->vk, fls);
+            uint64_t n_fl = atomic_fetch_add_explicit(&g_ubwc2_fmtlist, 1, memory_order_relaxed) + 1;
+            uint64_t n_s = atomic_load_explicit(&g_ubwc2_single, memory_order_relaxed);
+            uint64_t n_on = n_s + n_fl;
+            if ((n_on >= 8 && !(n_on & (n_on - 1))) || !(n_on % 256))
+                VLOG("DM_VK_UBWC=2: %llu colour targets with UBWC (%llu single-format, %llu via format-list), %llu stayed mutable, %llu fallbacks",
+                     (unsigned long long)n_on, (unsigned long long)n_s, (unsigned long long)n_fl,
+                     (unsigned long long)atomic_load_explicit(&g_ubwc2_mut, memory_order_relaxed),
+                     (unsigned long long)atomic_load_explicit(&g_ubwc2_fallback, memory_order_relaxed));
         } else {
             im->fl.any = 1;
-            atomic_fetch_add_explicit(&ubwc2_mut, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_ubwc2_mut, 1, memory_order_relaxed);
         }
     } else if (ubwc == 1) {
         if (f->kind <= 2) { VkFormat x[VKFL_MAX]; pthread_mutex_lock(&g_vlmu); im->fl.nx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE); pthread_mutex_unlock(&g_vlmu); for (int k = 0; k < im->fl.nx; k++) im->fl.x[k] = (uint32_t)x[k]; }   // learned view formats
@@ -1598,7 +1619,9 @@ static int img_own(vka_img *im, VkCommandBuffer cb) {   // caller holds g_tmu; 1
     tex_t t = {0}; t.serial = im->serial; t.mem = (uint8_t *)im->mem; t.d = im->d; t.L = im->L;
     if (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;   // (made with storage use, or upgraded to it)
     VkCommandBuffer ucb = !vka_scr_up && !ds_here(im, cb) && cb && cb == vka_rp_cb() && vka_up_on() ? vka_up_begin() : VK_NULL_HANDLE, rc = ucb ? ucb : cb;
+    g_gpu_only_hint = !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(im->d.flags & NVN_TEXTURE_FLAGS_IMAGE);
     vka_img *n = rc ? img_create(&t, &im->f, im->base) : NULL;   // (g_zwant is 0: memory of its own)
+    g_gpu_only_hint = 0;
     if (!n) { if (ucb) vka_up_end();
         static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8) VRED("zero-shared image serial %llu %ux%u format %#x: no memory of its own (%.0f MiB%s): its writes go to the memory it shares", (unsigned long long)im->serial,
                                                                       im->w, im->h, im->d.format, im->m.size / 1048576.0, rc ? "" : ", no command buffer");
@@ -1611,7 +1634,7 @@ static int img_own(vka_img *im, VkCommandBuffer cb) {   // caller holds g_tmu; 1
     if (ucb) vka_up_end();
     n->inited = 1;
     VkImage oi = im->img; vka_imem om = im->m; void *ov = im->views;
-    im->img = n->img; im->m = n->m; im->views = NULL; im->usage = n->usage; im->bytes = n->bytes; im->fl = n->fl;
+    im->img = n->img; im->m = n->m; im->views = NULL; im->usage = n->usage; im->cflags = n->cflags; im->nvf = n->nvf; memcpy(im->vf, n->vf, sizeof im->vf); im->bytes = n->bytes; im->fl = n->fl;
     img_unchanged_invalidate(im);
     n->img = oi; n->m = om; n->views = ov; n->bytes = 0;
     if (im->holds) { n->zold = im->zold; im->zold = n; }   // (a holder may read im->img unlocked: the old image stays until it lets go, vka_tex_drop)
@@ -2374,7 +2397,9 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
             mode = first_mode(t, &f, cpuw_take(t->serial, 0));
             soft = !base && !bc_src && soft_want(t, &f, mode);
             g_zwant = !bc_src && mode == ST_ZERO && !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE);   // (size: vkz_candidate)
+            g_gpu_only_hint = g_zwant;
             im = img_create(t, &f, soft ? soft_levels(d_levels_of(t)) : base);
+            g_gpu_only_hint = 0;
             g_zwant = 0;
             if (im && soft) soft_note(im, t);   // (a soft texture: from level 1, "Soft textures" above)
             if (im && t->mem && f.kind <= 2 && f.bw == 1 && f.bh == 1 && (f.bpb == 8 || f.bpb == 16) && VKA_ENV("DM_VK_BC_ALIAS", 1)) {
@@ -3585,6 +3610,52 @@ static int img_storage_upgrade(vka_img *im, VkCommandBuffer cb, VkFormat need) {
              (unsigned long long)im->serial, im->w, im->h, im->d.format, im->f.vk, im->d.flags, listed ? "without the image flag" : "through a view in another format", listed ? "" : " and that format in its list", named);
     return 1;
 }
+// Safe runtime fallback when a UBWC image (single-format or format-list under DM_VK_UBWC=2) is later viewed in an
+// unlisted compatible format: recreate in-place as fully mutable (fl.any=1, no UBWC), copy existing contents, and learn the pair.
+static int img_mutable_fallback_locked(vka_img *im, VkCommandBuffer cb, VkFormat need) {
+    if (!im || im->fl.any || !need || img_lists(im, need) || need == raw_unorm_twin(im->f.vk)) return 1;
+    if (im->f.kind <= 2 && !compressed(&im->f)) {
+        pthread_mutex_lock(&g_vlmu);
+        vl_learn(im->f.vk, need, im->w, im->h);
+        pthread_mutex_unlock(&g_vlmu);
+    }
+    if (!cb || (cb == vka_rp_cb() && vka_rp_is_open()) || im->par || im->nkids || im->rs || im->holds > 1) return 0;
+    tex_t t = {0}; t.serial = im->serial; t.mem = (uint8_t *)im->mem; t.d = im->d; t.L = im->L;
+    if (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    g_force_mutable = 1;
+    vka_img *n = img_create(&t, &im->f, im->base);
+    g_force_mutable = 0;
+    if (!n) return 0;
+    vka_img_barrier(cb, n->img, im->aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    VkImageCopy c[16]; uint32_t nc = 0;
+    for (uint32_t lv = 0; lv < im->levels && nc < 16; lv++) {
+        VkImageSubresourceLayers sr = {im->aspect, lv, 0, im->layers};
+        c[nc++] = (VkImageCopy){sr, {0, 0, 0}, sr, {0, 0, 0}, {im->w >> lv ? im->w >> lv : 1, im->h >> lv ? im->h >> lv : 1, im->depth >> lv ? im->depth >> lv : 1}};
+    }
+    vk.vkCmdCopyImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, n->img, VK_IMAGE_LAYOUT_GENERAL, nc, c);
+    vka_barrier(cb);
+    VkImage oi = im->img; vka_imem od = im->m; void *ov = im->views; uint64_t ob = im->bytes;
+    im->img = n->img; im->m = n->m; im->views = NULL; im->usage = n->usage; im->cflags = n->cflags; im->nvf = n->nvf; memcpy(im->vf, n->vf, sizeof im->vf); im->bytes = n->bytes; im->fl = n->fl;
+    img_unchanged_invalidate(im);
+    n->img = oi; n->m = od; n->views = ov; n->bytes = ob; g_img_bytes -= ob;
+    if (im->holds) { n->zold = im->zold; im->zold = n; }
+    else vka_after(vka_fence_last() + 1, img_destroy, n);
+    atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release);
+    unsigned named = redirty_ids(im);
+    atomic_fetch_add_explicit(&g_ubwc2_fallback, 1, memory_order_relaxed);
+    static _Atomic int k;
+    if (atomic_fetch_add(&k, 1) < 8)
+        VLOG("DM_VK_UBWC=2 fallback: serial %llu %ux%u VkFormat %d asked for unlisted view VkFormat %d -> remade mutable (content copied, %u IDs rewritten)",
+             (unsigned long long)im->serial, im->w, im->h, im->f.vk, need, named);
+    return 1;
+}
+int vka_tex_ensure_fmt(vka_img *im, VkCommandBuffer cb, VkFormat need) {
+    if (!im || im->fl.any || !need || img_lists(im, need) || need == raw_unorm_twin(im->f.vk)) return 1;
+    pthread_mutex_lock(&g_tmu);
+    int ok = img_mutable_fallback_locked(im, cb, need);
+    pthread_mutex_unlock(&g_tmu);
+    return ok;
+}
 
 // A shader-image binding's view format need, when it is another uncompressed format of im's texel size that im's format list lacks: the pair is learned for every size of
 // image-intent textures (vl_formats), and need is returned for the caller to remake im with it (img_storage_upgrade). UNDEFINED: none needed, or the pair cannot be listed
@@ -3647,6 +3718,7 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
     if (im && e->img && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }   // (shaders write it: memory of its own first)
     if (im && e->img && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, VK_FORMAT_UNDEFINED); pthread_mutex_unlock(&g_tmu); }
     if (im && e->img) { VkFormat need = img_view_learn(e, im); if (need) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); } }
+    if (im && !e->img && !im->fl.any) { VkFormat vfk = view_fmt(e, im).vk; if (!img_lists(im, vfk)) vka_tex_ensure_fmt(im, cb, vfk); }
     VkImageView view = (im && !treg_dead(id, e)) ? view_of(e, im, -1, 0, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
     if (!view) view = g_null_view;
     *serial = view != g_null_view && im ? im->serial : 0;
@@ -3885,6 +3957,12 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     if (storage && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }   // (a shader image: memory of its own before the draw writes it; vka_tex_id_storage_pending ended the pass)
     if (!storage && im->m.size >= big_min()) { pthread_mutex_lock(&g_tmu); im->nsamp++; pthread_mutex_unlock(&g_tmu); }   // (DM_VK_BIGIMG_MB: bound for sampling)
     if (storage && (!(im->usage & VK_IMAGE_USAGE_STORAGE_BIT) || need)) { pthread_mutex_lock(&g_tmu); int ok = img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); if (!ok && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); im_unhold_locked(im); pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; } }
+    if (!im->fl.any) {
+        VkFormat ask = ovr ? ovr : (storage ? vf.vk : vf.view);
+        if (ask && !img_lists(im, ask) && ask != raw_unorm_twin(im->f.vk)) {
+            pthread_mutex_lock(&g_tmu); img_mutable_fallback_locked(im, cb, ask); pthread_mutex_unlock(&g_tmu);
+        }
+    }
     // Bound as a shader image the shader writes (the binding's DMSH_VK_BF_RW, or a host pass's output): the GPU writes it (nvn_mtl.m mtl_tex_gpu_owned: ShaderWrite usage), so
     // its storage is no longer its content. Without this a CPU write near a tracked image's pages re-uploaded stale storage over what a compute pass wrote (DKB's 1x1 R16F
     // texture, re-uploaded in the level). A shader image only read is not a write (vka_wbfollow.h wbf_view_writes: Mario Tennis Fever's glyph cache)
@@ -4205,7 +4283,18 @@ int vka_tex_id_storage_pending(int id) {
 int vka_tex_id_pending(int id) {
     pthread_mutex_lock(&g_tmu);
     int r = 0;
-    if (id > 0 && id < (int)TREG_ID_LIMIT) { treg_ent *ep = treg_ptr(id); if (ep && ep->t.serial && (ep->t.d.target != NVN_TEXTURE_TARGET_BUFFER || !VKA_ENV("DM_VK_TBUF", 1)) && !map_get(ep->t.serial)) r = 1; }
+    if (id > 0 && id < (int)TREG_ID_LIMIT) {
+        treg_ent *ep = treg_ptr(id);
+        if (ep && ep->t.serial && (ep->t.d.target != NVN_TEXTURE_TARGET_BUFFER || !VKA_ENV("DM_VK_TBUF", 1))) {
+            smap_ent *se = map_get(ep->t.serial);
+            if (!se) r = 1;
+            else if (se->im && !se->im->fl.any) {
+                vka_fmt vf = view_fmt(ep, se->im);
+                VkFormat ask = ep->img ? vf.vk : vf.view;
+                if (ask && !img_lists(se->im, ask) && ask != raw_unorm_twin(se->im->f.vk)) r = 1;
+            }
+        }
+    }
     pthread_mutex_unlock(&g_tmu);
     return r;
 }
