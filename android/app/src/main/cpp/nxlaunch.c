@@ -605,8 +605,8 @@ JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_pinThreads(JNIEnv *env, 
         name[strcspn(name, "\n")] = 0;
         const cpu_set_t *to = NULL;
         if (!strncmp(name, "0x", 2)) to = &guest;
-        else if (!strcmp(name, "vk-psoasync") || !strncmp(name, "vk-pre-", 7) || !strncmp(name, "vk-svar-", 8)) to = &bg_async;
-        else if (has_little && (!strcmp(name, "vk-prewarm") || !strcmp(name, "vk-psopt") || !strcmp(name, "vk-pcache") ||
+        else if (!strcmp(name, "vk-psoasync") || !strcmp(name, "vk-psopt") || !strncmp(name, "vk-pre-", 7) || !strncmp(name, "vk-svar-", 8)) to = &bg_async;
+        else if (has_little && (!strcmp(name, "vk-prewarm") || !strcmp(name, "vk-pcache") ||
                                 !strcmp(name, "vk-upload") || !strcmp(name, "vk-rss") || !strcmp(name, "dm-lfthreads") ||
                                 !strcmp(name, "nxlog") || !strcmp(name, "dm-audio-feed") || !strcmp(name, "dm-audio-ev"))) to = &little;
         if (!to) continue;   // vk-replay, vk-enc, or unplaced thread

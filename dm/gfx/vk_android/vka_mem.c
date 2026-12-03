@@ -1922,7 +1922,7 @@ int vka_mod_off(uint64_t addr, const char **name, uint64_t *off) {
     *name = m->name; *off = addr - (uint64_t)(uintptr_t)m->base; return 1;
 }
 // ---------- File-backed pools (DM_MEM_FILEBACK; vka_fileback.h) ----------
-// From Anka Native (EddizEge's MIT fork, v0.2.2; NOTICE.md). DM_MEM_FILEBACK (read once; default 1 with the shader kind, every game; 0 turns it off; the launcher's
+// From Anka Native (EddizEge's MIT fork, v0.2.2; NOTICE.md). DM_MEM_FILEBACK (read once; default 0 on Android; 1 enables with the shader kind; the launcher's
 // per-game "RAM saver (uses storage)" sets DM_MEM_FILEBACK_KINDS=shader,texture): a memory pool of the kinds DM_MEM_FILEBACK_KINDS names (default "shader";
 // "shader,texture" adds the large ones) becomes, at
 // nvnMemoryPoolInitialize (hle_nvn.c, after mtl_pool_add), a MAP_SHARED mapping of an unlinked sparse file in TMPDIR (the app's cache folder) instead of private anonymous
@@ -1944,25 +1944,25 @@ static pthread_mutex_t g_fbmu = PTHREAD_MUTEX_INITIALIZER;   // the table and th
 static vkfb_tab g_fb; static _Atomic int g_fb_n;            // pieces still mapped from the file (g_fb_n: their count, read without the lock)
 static int g_fb_fd = -2, g_fb_pm = -2, g_fb_err; static uint64_t g_fb_next;
 static struct { uint64_t pools, moved, back, cut, fails, back_fails, gone; int64_t wb0; } g_fbs;
+static int64_t fb_min_mb(void) {
+    static int64_t min_mb = -1;
+    if (min_mb < 0) {
+        const char *e = getenv("DM_MEM_FILEBACK_MIN_MB");
+        min_mb = e && *e ? atoll(e) : 16;
+        if (min_mb < 0) min_mb = 0;
+    }
+    return min_mb;
+}
 static int fb_kinds(void) {   // bit 1 shader, bit 2 texture; 0 off
     static int v = -1;
     if (v >= 0) return v;
     const char *e = getenv("DM_MEM_FILEBACK"), *k = getenv("DM_MEM_FILEBACK_KINDS");
-    int on = 0;
-    if (e && *e) {
-        on = atoi(e) > 0;
-    } else {
-        // Default on (shader pools only) for <= 8.5 GiB devices so write-once CPU shader pools stay droppable clean file pages instead of zram.
-        uint64_t mtot_kb = 0;
-        FILE *f = fopen("/proc/meminfo", "re");
-        if (f) { char ln[128]; while (fgets(ln, sizeof ln, f)) if (!strncmp(ln, "MemTotal:", 9)) { mtot_kb = strtoull(ln + 9, NULL, 10); break; } fclose(f); }
-        on = mtot_kb > 0 && mtot_kb <= 8704ull * 1024ull;
-    }
+    int on = e && *e ? atoi(e) > 0 : 0;
     v = 0;
     if (on) { const char *ks = k && *k ? k : "shader"; v = (strstr(ks, "shader") ? 1 : 0) | (strstr(ks, "texture") ? 2 : 0);
               if ((v & 1) && !nvn_shader_pools_deferred()) { v &= ~1; VLOG("file-backed pools: shader kind off: DM_VK_PLACE_SHADER_POOLS=1 places shader-code pools for their address"); }
-              if (v) VLOG("file-backed pools (DM_MEM_FILEBACK): %s%s%s (DM_MEM_FILEBACK_KINDS=%s), an unlinked file in %s", v & 1 ? "shader-code pools" : "", v == 3 ? " and " : "",
-                   v & 2 ? "texture pools (large: flash writes at every area load)" : "", ks, getenv("TMPDIR") ? getenv("TMPDIR") : "(no TMPDIR: off)");
+              if (v) VLOG("file-backed pools (DM_MEM_FILEBACK): %s%s%s (DM_MEM_FILEBACK_KINDS=%s, min %lld MiB), an unlinked file in %s", v & 1 ? "shader-code pools" : "", v == 3 ? " and " : "",
+                   v & 2 ? "texture pools (large: flash writes at every area load)" : "", ks, (long long)fb_min_mb(), getenv("TMPDIR") ? getenv("TMPDIR") : "(no TMPDIR: off)");
               if (!v && !strstr(ks, "shader") && !strstr(ks, "texture")) VRED("DM_MEM_FILEBACK_KINDS=%s names no kind (shader, texture): file-backed pools stay off", ks); }
     return v;
 }
@@ -1992,6 +1992,8 @@ static int fb_runs(uintptr_t lo, uintptr_t hi, prun *pr, int *npr, vkfb_run *rr,
 }
 void dm_gfx_pool_fileback(const void *mem, uint64_t size, int kind) {   // hle_nvn.c nvnMemoryPoolInitialize, after mtl_pool_add; kind 1 shader code, 2 other
     int k = fb_kinds(); if (!(k & kind) || !size) return;
+    int64_t min_mb = fb_min_mb();
+    if (min_mb > 0 && size < ((uint64_t)min_mb << 20)) return;   // guard against small transient pools causing UFS wear and I/O stalls
     if (kind == 2) { static int64_t mb = -1; if (mb < 0) { const char *e = getenv("DM_MEM_FILEBACK_MB"); mb = e && *e ? atoll(e) : 64; } if (size < (uint64_t)mb << 20) return; }
     uintptr_t lo = (uintptr_t)mem, hi = lo + size; const char *what = kind == 1 ? "shader code" : "texture";
     if ((lo | size) & (VKFB_PG - 1)) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VLOG("file-backed pools: pool %#lx+%#llx is not page aligned: stays anonymous", (unsigned long)lo, (unsigned long long)size); return; }

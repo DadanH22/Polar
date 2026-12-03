@@ -1472,7 +1472,12 @@ static int floor_top(void) { int s = VKA_ENV("DM_VK_GPU_FLOOR", 100); return s <
 // the game could run at. Before 2026-11-05 there was no floor at all there: on Turnip DKB stayed at 20 fps with 33-36 ms of GPU time a frame, as the system driver did with
 // DM_VK_GPU_FLOOR=0. It has no level: DM_VK_GPU_FLOOR > 0 turns it on, 0 off, as does DM_VK_GPU_FLOOR_ADPF=0 (live); DM_VK_ADPF_SPAN set explicitly decides the reports. On the Adreno 840 with Turnip it did not raise the GPU clock (282-646 MHz, mean 380; 2026-11-05)
 int vka_floor_adpf(void) { return !V.perf_hint && !g_kg_n && floor_top() > 0 && VKA_ENV("DM_VK_GPU_FLOOR_ADPF", 1); }
-static int floor_tail_adapt_on(void) { return floor_mode() == 2 && g_kg_host && VKA_ENV("DM_VK_GPU_FLOOR_TAIL_ADAPT", 1) != 0; }
+static int floor_tail_adapt_on(void) {
+    if (floor_mode() != 2 || !g_kg_host) return 0;
+    const char *e = getenv("DM_VK_GPU_FLOOR_ADAPT");
+    if (e && *e) return atoi(e) != 0;
+    return VKA_ENV("DM_VK_GPU_FLOOR_TAIL_ADAPT", 0) != 0;
+}
 int vka_floor_adapt_state(void) { return floor_tail_adapt_on() ? atomic_load_explicit(&g_floor_need, memory_order_relaxed) : -1; }
 // Hysteresis gate for host-DCVS mode 2 (Adreno 650): engages level-1 clock floor only when rolling GPU busy exceeds
 // 75% of active budget (85% under thermal >= 3) or frame misses target while GPU-bound, and releases after 60 frames

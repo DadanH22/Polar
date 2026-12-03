@@ -10,7 +10,7 @@ int main(void) {
     // 1+3+4 SoC (Snapdragon 870: 4x1804 + 3x2419 + 1x3187 MHz)
     long sd870[8] = {1804800, 1804800, 1804800, 1804800, 2419200, 2419200, 2419200, 3187200};
     vka_aff_masks m = vka_aff_compute(sd870, 8);
-    CHECK(m.replay == 0x70u, "SD870 replay mask: want 0x70 (mid), got %#x", m.replay);
+    CHECK(m.replay == 0xf0u, "SD870 replay mask: want 0xf0 (fast), got %#x", m.replay);
     CHECK(m.enc == 0x70u, "SD870 enc mask: want 0x70, got %#x", m.enc);
     CHECK(m.mid == 0x70u, "SD870 mid mask: want 0x70, got %#x", m.mid);
     CHECK(m.prime == 0x80u, "SD870 prime mask: want 0x80, got %#x", m.prime);

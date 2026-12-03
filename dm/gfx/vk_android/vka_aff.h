@@ -7,7 +7,7 @@
 #include <unistd.h>
 
 typedef struct {
-    uint32_t replay;   // default replay mask: mid on 3-cluster (nmid >= 2 && nprime >= 1), else fast (big + prime)
+    uint32_t replay;   // default replay mask: fast cores (big + prime, never little cores)
     uint32_t enc;      // big/mid cores when >= 2 exist, else fast (keeps encoder off prime contention on 1+3+4 SoCs)
     uint32_t mid;      // middle cluster (f > lo && f < hi); 0 on 1- or 2-cluster SoCs
     uint32_t prime;    // highest-clock cluster (f == hi); 0 on homogeneous/unknown
@@ -30,7 +30,7 @@ static inline vka_aff_masks vka_aff_compute(const long *khz, int n) {
     }
     if (!hi || hi == lo) return r;
     uint32_t fast = 0, mid = 0, prime = 0, little = 0;
-    int nmid = 0, nprime = 0;
+    int nmid = 0;
     for (int c = 0; c < n; c++) {
         long f = khz[c];
         if (f <= 0) continue;
@@ -38,7 +38,7 @@ static inline vka_aff_masks vka_aff_compute(const long *khz, int n) {
             little |= 1u << c;
         } else {
             fast |= 1u << c;
-            if (f == hi) { prime |= 1u << c; nprime++; }
+            if (f == hi) { prime |= 1u << c; }
             else { mid |= 1u << c; nmid++; }
         }
     }
@@ -46,7 +46,7 @@ static inline vka_aff_masks vka_aff_compute(const long *khz, int n) {
     r.prime = prime;
     r.little = little;
     r.fast = fast;
-    r.replay = (nmid >= 2 && nprime >= 1) ? mid : fast;
+    r.replay = fast;
     r.enc = nmid >= 2 ? mid : fast;
     return r;
 }
