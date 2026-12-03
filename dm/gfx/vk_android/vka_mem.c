@@ -1168,7 +1168,7 @@ int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max) {
 // 1,183 MiB of physical pools (GPU_NO_ACCESS) that only back virtual pools, 371 MiB of CPU_NO_ACCESS texture pools; placed at Initialize, all of it was committed
 // (docs/reference/memory.md "Placed pools commit what the game only reserved"). DM_VK_PLACE_LAZY=0 places every pool at Initialize, as before.
 // Large pools are placed by parts (vka_place.h): a pool of at least DM_VK_PLACE_PART_MB (1024; 0 = whole pools, as before) becomes placed memory granule by granule
-// (DM_VK_PLACE_GRANULE_MB, 16, counted from the pool's start): the granules the GPU is given an address in, not the whole pool. Pokemon Pokopia makes a 3.4 GiB pool
+// (DM_VK_PLACE_GRANULE_MB, 32, counted from the pool's start): the granules the GPU is given an address in, not the whole pool. Pokemon Pokopia makes a 3.4 GiB pool
 // before its first frame and gives the GPU a buffer 38 MiB into it: placed whole, its 3.4 GiB of driver memory (committed when allocated) and the rest made the low-memory
 // killer end the game before its first frame. NVN gives the GPU an address only by a buffer, a texture or the pool's own address (which places the rest of the pool),
 // so a granule no buffer or texture lies in is one the GPU is never sent to. A range given to the GPU across a granule placed earlier and one placed now lies in two
@@ -1193,7 +1193,7 @@ static uint64_t part_min(void) {
 }
 static uint64_t part_gran(void) {
     static int64_t v = -1;
-    if (v < 0) { int64_t m = VKA_ENV("DM_VK_PLACE_GRANULE_MB", 16); if (m < 1) m = 1; v = m << 20; uintptr_t al = pg_align(); v = (v + (int64_t)al - 1) & ~(int64_t)(al - 1); }
+    if (v < 0) { int64_t m = VKA_ENV("DM_VK_PLACE_GRANULE_MB", 32); if (m < 1) m = 1; v = m << 20; uintptr_t al = pg_align(); v = (v + (int64_t)al - 1) & ~(int64_t)(al - 1); }
     return (uint64_t)v;
 }
 static int can_place(uint64_t size) { return size && vka_ok() && placed_on() && (V.placed || V.fd_alias); }
@@ -1285,6 +1285,8 @@ typedef struct { uint64_t id; uintptr_t a, e; const char *why; } join_req;
 static join_req *g_join;   // the asks across parts, by pool (under g_pmu)
 static int g_njoin, g_joincap; static _Atomic int g_join_n;   // (g_join_n: the count, read without the lock by vka_mem_join_due)
 static uint64_t join_cap(void) { static int64_t v = -1; if (v < 0) { v = (int64_t)VKA_ENV("DM_VK_PLACE_JOIN_MB", 256) << 20; if (v < 0) v = 0; if (!v) VLOG("DM_VK_PLACE_JOIN_MB=0: parts of a pool that a range given to the GPU lies across are not joined"); } return (uint64_t)v; }
+static uint64_t join_expand_cap(void) { static int64_t v = -1; if (v < 0) { v = (int64_t)VKA_ENV("DM_VK_PLACE_JOIN_EXPAND_MB", 128) << 20; if (v < 0) v = 0; } return (uint64_t)v; }
+static uint64_t g_join_idle_avoided, g_join_expanded_parts;
 static int join_queue(uint64_t id, uintptr_t a, uintptr_t e, const char *why) {   // caller holds g_pmu; 0 = not queued
     if (!join_cap()) return 0;
     for (int j = 0; j < g_njoin; j++) if (g_join[j].id == id && g_join[j].a <= a && g_join[j].e >= e) return 1;   // (covered by a queued join)
@@ -1598,7 +1600,38 @@ void vka_mem_join_due(void) {
             pthread_mutex_unlock(&g_pmu);
             if (!has_contig) return;
         } else {
+            // Snapshot pending join bounds to filter out joins already covered by a single segment before stalling the queue
+            int nj = g_njoin;
+            join_req *snap = malloc((size_t)nj * sizeof *snap);
+            if (snap) memcpy(snap, g_join, (size_t)nj * sizeof *snap);
             pthread_mutex_unlock(&g_pmu);
+            if (snap) {
+                uint8_t *drop = calloc((size_t)nj, 1);
+                if (drop) {
+                    pthread_rwlock_rdlock(&g_rw);
+                    for (int j = 0; j < nj; j++) {
+                        int tk0 = 0, tk1 = 0;
+                        if (vkp_join(g_sg, sizeof *g_sg, g_nsg, snap[j].a, snap[j].e, &tk0, &tk1) <= 1) drop[j] = 1;
+                    }
+                    pthread_rwlock_unlock(&g_rw);
+                    pthread_mutex_lock(&g_pmu);
+                    int w = 0, need_idle = 0;
+                    for (int j = 0; j < g_njoin; j++) {
+                        int d = 0;
+                        for (int s = 0; s < nj; s++) if (drop[s] && g_join[j].id == snap[s].id && g_join[j].a == snap[s].a && g_join[j].e == snap[s].e) { d = 1; break; }
+                        if (d) continue;
+                        g_join[w++] = g_join[j];
+                        for (int i = 0; i < g_npool; i++) if (g_pool[i].id == g_join[j].id && g_pool[i].lazy == 1) { need_idle = 1; break; }
+                    }
+                    g_njoin = w; atomic_store(&g_join_n, w);
+                    pthread_mutex_unlock(&g_pmu);
+                    free(drop);
+                    free(snap);
+                    if (!need_idle && !has_contig) { g_join_idle_avoided++; return; }
+                } else {
+                    free(snap);
+                }
+            }
         }
     }
     uint64_t t0 = mono_ns();
@@ -1631,7 +1664,31 @@ void vka_mem_join_due(void) {
             // since the range is one the GPU is given now. These were left to the contiguous joins at each submission's start, which ran whatever the memory-map count
             // and are now kept for map pressure (DM_VK_COALESCE_PCT): without this, Kirby and the Forgotten Land's textures in a shader-code pool that lie across a
             // part shared with another pool were skipped (missing textures, `which are not joined (a part is shared with another pool)`, 2026-11-13)
-            if (!alias && fits) { seglist *lp = shared ? NULL : &l; done = nalias ? join_alias(k0, k1, lp) : join(k0, k1, lp); across = done && shared; }
+            if (!alias && fits) {
+                uint64_t ecap = join_expand_cap();
+                if (ecap > join_cap()) ecap = join_cap();
+                if (V.max_alloc && ecap > V.max_alloc) ecap = V.max_alloc;
+                if (!shared && ecap > jhi - jlo) {
+                    int ek0 = k0, ek1 = k1;
+                    while (ek0 > 0 && g_sg[ek0 - 1].hi == g_sg[ek0].lo &&
+                           g_sg[ek0 - 1].fd_alias == g_sg[ek0].fd_alias &&
+                           g_sg[ek0 - 1].refs == 1 && sl_has(&l, g_sg[ek0 - 1].lo) &&
+                           (g_sg[ek1].hi - g_sg[ek0 - 1].lo) <= ecap) {
+                        ek0--;
+                    }
+                    while (ek1 + 1 < g_nsg && g_sg[ek1].hi == g_sg[ek1 + 1].lo &&
+                           g_sg[ek1 + 1].fd_alias == g_sg[ek1].fd_alias &&
+                           g_sg[ek1 + 1].refs == 1 && sl_has(&l, g_sg[ek1 + 1].lo) &&
+                           (g_sg[ek1 + 1].hi - g_sg[ek0].lo) <= ecap) {
+                        ek1++;
+                    }
+                    if (ek0 < k0 || ek1 > k1) {
+                        g_join_expanded_parts += (uint64_t)((ek1 - ek0 + 1) - c);
+                        k0 = ek0; k1 = ek1; c = k1 - k0 + 1; jlo = g_sg[k0].lo; jhi = g_sg[k1].hi;
+                    }
+                }
+                seglist *lp = shared ? NULL : &l; done = nalias ? join_alias(k0, k1, lp) : join(k0, k1, lp); across = done && shared;
+            }
         }
         pthread_mutex_unlock(&g_pl);
         pthread_mutex_lock(&g_pmu);
@@ -1639,8 +1696,9 @@ void vka_mem_join_due(void) {
         pthread_cond_broadcast(&g_lzcv);
         pthread_mutex_unlock(&g_pmu);
         static uint64_t nj; static _Atomic int nred;
-        if (done) { if (++nj <= 16 || !(nj & 63)) VLOG("memory pool %#lx+%#llx: %d parts joined into one%s, %#lx+%#lx, for %#lx+%#lx (%s; queue idle %.1f ms, join %.1f ms; %llu joins)", (unsigned long)pe.mem, (unsigned long long)pe.size, c,
-                                                      across ? " with the other pools that share them" : "", (unsigned long)jlo, (unsigned long)(jhi - jlo), (unsigned long)q.a, (unsigned long)(q.e - q.a), q.why, (t1 - t0) / 1e6, (mono_ns() - tj) / 1e6, (unsigned long long)nj); }
+        if (done) { if (++nj <= 16 || !(nj & 63)) VLOG("memory pool %#lx+%#llx: %d parts joined into one%s, %#lx+%#lx, for %#lx+%#lx (%s; queue idle %.1f ms, join %.1f ms; %llu joins, expanded +%llu parts, %llu idle waits avoided)", (unsigned long)pe.mem, (unsigned long long)pe.size, c,
+                                                      across ? " with the other pools that share them" : "", (unsigned long)jlo, (unsigned long)(jhi - jlo), (unsigned long)q.a, (unsigned long)(q.e - q.a), q.why, (t1 - t0) / 1e6, (mono_ns() - tj) / 1e6, (unsigned long long)nj,
+                                                      (unsigned long long)g_join_expanded_parts, (unsigned long long)g_join_idle_avoided); }
         else if (c > 1 && atomic_fetch_add(&nred, 1) < 8)
             VRED("memory pool %#lx+%#llx: %#lx+%#lx (%s) lies across %d of its parts, %#lx+%#lx, which are not joined (%s): lookups over the whole range fail (draws that need it in one piece are skipped)",
                  (unsigned long)pe.mem, (unsigned long long)pe.size, (unsigned long)q.a, (unsigned long)(q.e - q.a), q.why, c, (unsigned long)jlo, (unsigned long)(jhi - jlo),
