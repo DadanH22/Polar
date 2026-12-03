@@ -1927,17 +1927,40 @@ static void maps_start_once(void) {
 }
 static void maps_start(void) { static pthread_once_t o = PTHREAD_ONCE_INIT; pthread_once(&o, maps_start_once); }
 
-// The `[mem] rss:` line (vka_rsslog.h; docs/reference/memory.md "A per-category RSS line"): where the process's RAM is, by category, every DM_MEM_RSSLOG seconds (60; 0 off)
-// and at the first frame the game presents. Its own thread, never the render thread: /proc/self/smaps costs tens of ms with tens of thousands of maps and holds the
-// address space's lock for each read, so it is read once a minute, in one pass of 128 KiB reads with no allocation
+// The `[mem] rss:` line (vka_rsslog.h; docs/reference/memory.md "A per-category RSS line"): disabled by default (DM_MEM_RSSLOG=0)
+// to avoid periodic kernel mmap_lock stalls on /proc/self/smaps (117-145 ms spikes on vk-replay). When explicitly enabled
+// (DM_MEM_RSSLOG=<seconds>), defaults to lightweight /proc/self/smaps_rollup + /proc/meminfo (with /proc/self/statm
+// fallback) without holding mmap_lock across thousands of VMAs; set DM_MEM_RSSLOG_FULL=1 for per-VMA /proc/self/smaps.
 static void rss_slurp(const char *path, char *b, size_t n) {
     b[0] = 0; int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return;
     size_t have = 0; ssize_t k; while (have + 1 < n && (k = read(fd, b + have, n - 1 - have)) > 0) have += (size_t)k;
     close(fd); b[have] = 0;
 }
 static void rss_log(const char *why) {
+    static char roll[2048], mi[4096], line[1536];
+    int full = VKA_ENV("DM_MEM_RSSLOG_FULL", 0) != 0;
+    if (!full) {
+        uint64_t t0 = mono_ns();
+        rss_slurp("/proc/self/smaps_rollup", roll, sizeof roll);
+        rss_slurp("/proc/meminfo", mi, sizeof mi);
+        double ms = (mono_ns() - t0) / 1e6;
+        uint64_t rss_kb = roll[0] ? vkrs_kb(roll, "Rss") : 0;
+        uint64_t pss_kb = roll[0] ? vkrs_kb(roll, "Pss") : 0;
+        uint64_t sw_kb = roll[0] ? vkrs_kb(roll, "Swap") : 0;
+        if (!rss_kb) {
+            char statm[128] = "";
+            rss_slurp("/proc/self/statm", statm, sizeof statm);
+            unsigned long long tot_p = 0, res_p = 0;
+            if (sscanf(statm, "%llu %llu", &tot_p, &res_p) == 2)
+                rss_kb = (uint64_t)res_p * ((uint64_t)getpagesize() / 1024u);
+        }
+        uint64_t av_kb = vkrs_kb(mi, "MemAvailable");
+        LOG("[mem] rss: rollup rss %.0f pss %.0f swap %.0f MiB; MemAvailable %.0f MiB; read in %.1f ms (%s, DM_MEM_RSSLOG; DM_MEM_RSSLOG_FULL=1 for per-VMA smaps)",
+            rss_kb / 1024.0, pss_kb / 1024.0, sw_kb / 1024.0, av_kb / 1024.0, ms, why);
+        return;
+    }
     uint8_t *gb; size_t gs; void svc_guest_range(uint8_t **base, size_t *size); svc_guest_range(&gb, &gs);
-    static char buf[131072], roll[2048], mi[4096], line[1536];
+    static char buf[131072];
     vkrs_t st; vkrs_init(&st);
     int fd = open("/proc/self/smaps", O_RDONLY | O_CLOEXEC); if (fd < 0) return;
     size_t have = 0; ssize_t k; uint64_t t0 = mono_ns();
@@ -1952,12 +1975,12 @@ static void rss_log(const char *why) {
     double ms = (mono_ns() - t0) / 1e6;
     rss_slurp("/proc/self/smaps_rollup", roll, sizeof roll); rss_slurp("/proc/meminfo", mi, sizeof mi);
     vkrs_format(line, sizeof line, &st, roll, mi);
-    LOG("[mem] rss: %s; read in %.0f ms (%s, DM_MEM_RSSLOG)", line, ms, why);
+    LOG("[mem] rss: %s; read in %.0f ms (%s, DM_MEM_RSSLOG_FULL=1)", line, ms, why);
 }
 static void *rss_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-rss");
     if (VKA_ENV("DM_VK_AFF_AUTO", 1) && !VKA_ENV("DM_VK_AFF_ALL", 0)) { vka_aff_masks aff = vka_aff_topology(); vka_aff_pin_self(aff.little); }
-    const char *e = getenv("DM_MEM_RSSLOG"); int period = e && *e ? atoi(e) : 60;
+    const char *e = getenv("DM_MEM_RSSLOG"); int period = e && *e ? atoi(e) : 0;
     if (period <= 0) return NULL;
     uint64_t vka_frame(void); int first = 0; uint64_t last = mono_ns();
     for (;;) {
@@ -1968,7 +1991,11 @@ static void *rss_main(void *arg) {
     }
     return NULL;
 }
-static void rss_start_once(void) { pthread_t th; if (!pthread_create(&th, NULL, rss_main, NULL)) pthread_detach(th); }
+static void rss_start_once(void) {
+    const char *e = getenv("DM_MEM_RSSLOG"); int period = e && *e ? atoi(e) : 0;
+    if (period <= 0) return;
+    pthread_t th; if (!pthread_create(&th, NULL, rss_main, NULL)) pthread_detach(th);
+}
 static void rss_start(void) { static pthread_once_t o = PTHREAD_ONCE_INIT; pthread_once(&o, rss_start_once); }
 
 // The hook hle_svc.c calls when it gives guest memory back (weak no-op there for the Apple builds; its region and open hooks stay the weak no-ops)
