@@ -1497,9 +1497,13 @@ static inline int tisbuf_get(int id) {   // 0 = not a buffer texture
 // The image made again from texture level base (caller holds g_tmu): the old image, its memory and views go when the GPU is done with them, and the texture IDs that name it
 // are written again at this submission (vka_tex_prepare); then everything is uploaded
 static uint64_t g_rebase;
+static uint32_t g_pfb_empty_streak, g_pfb_stride = 1;
+static uint64_t g_pfb_sub_cnt, g_pfb_backoff_skip, g_pfb_backoff_logged;
+static void pfb_backoff_reset_locked(void) { g_pfb_empty_streak = 0; g_pfb_stride = 1; }
 static unsigned redirty_ids(vka_img *im) {   // the texture IDs registered with im's texture, written again at this submission (caller holds g_tmu)
     unsigned nid = 0;
     for (int id = 1; id < g_ntreg; id++) { treg_ent *e = treg_ptr(id); if (!e || !e->t.serial) continue; smap_ent *se = map_get(e->t.serial); if (se && se->im == im) { dirty(&g_tdirty, &g_ntd, &g_tdcap, &g_tdflag, TREG_ID_LIMIT, id); nid++; } }
+    if (nid) pfb_backoff_reset_locked();
     return nid;
 }
 static int img_rebase(vka_img *im, uint32_t base, VkCommandBuffer cb) {
@@ -3308,6 +3312,11 @@ void vka_tex_pfb_draw(void) { if (atomic_load_explicit(&g_pfb, memory_order_rela
 void vka_tex_pfb_commit(VkCommandBuffer cb, uint64_t fence) {
     if (!cb || atomic_load(&g_pfb) <= 0 || !atomic_exchange(&g_pfb_any, 0)) return;
     pthread_mutex_lock(&g_tmu);
+    if (VKA_ENV("DM_VK_POOL_FB_BACKOFF", 1) != 0 && g_pfb_stride > 1 && (++g_pfb_sub_cnt % (uint64_t)g_pfb_stride) != 0) {
+        g_pfb_backoff_skip++;
+        pthread_mutex_unlock(&g_tmu);
+        return;
+    }
     uint32_t n = (uint32_t)g_ntreg, k = PFB_RING; if (n > PFB_BYTES) n = PFB_BYTES;   // g_pfb_st is one byte per texture ID now
     for (uint32_t i = 0; i < PFB_RING && k == PFB_RING; i++) if (!g_pfb_r[i].busy) k = i;
     if (!n || k == PFB_RING) { g_pfb_skip++; atomic_store(&g_pfb_any, 1); pthread_mutex_unlock(&g_tmu); return; }   // (every slot waiting: the bits stay for the next submission's copy)
@@ -3362,13 +3371,21 @@ static void pfb_consume_locked(void) {
     for (int k = 0; k < PFB_RING; k++) {
         if (!g_pfb_r[k].busy || g_pfb_r[k].fence > done) continue;
         const uint8_t *bd = (const uint8_t *)(g_pfb_ring.ptr + (size_t)k * PFB_BYTES);
+        uint64_t h0 = g_pfb_hits;
         for (uint32_t i = 0; i < g_pfb_r[k].n; i++) if (bd[i]) pfb_hit((int)i, frame, fence);
+        if (g_pfb_hits > h0) pfb_backoff_reset_locked();
+        else if (++g_pfb_empty_streak >= 8 && g_pfb_stride < 60) {
+            uint32_t ns = g_pfb_stride * 2;
+            g_pfb_stride = ns > 60 ? 60 : ns;
+        }
         g_pfb_r[k].busy = 0; g_pfb_nrb++;
     }
-    if (g_pfb_nrb >= g_pfb_logged + 1800 || (g_pfb_nrb && !g_pfb_logged)) {
+    if (g_pfb_nrb >= g_pfb_logged + 1800 || g_pfb_backoff_skip >= g_pfb_backoff_logged + 1800 ||
+        ((g_pfb_nrb || g_pfb_backoff_skip) && !g_pfb_logged && !g_pfb_backoff_logged)) {
         g_pfb_logged = g_pfb_nrb;
-        VLOG("texture pool reads: %llu readbacks (%llu put off, every slot waiting), %llu IDs read in them, %llu slots made for a read (%llu images made, %.1f MiB, %llu of them for an ID made before: evicted and read again)",
-             (unsigned long long)g_pfb_nrb, (unsigned long long)g_pfb_skip, (unsigned long long)g_pfb_hits, (unsigned long long)g_pfb_wants, (unsigned long long)g_pfb_made, g_pfb_made_b / 1048576.0, (unsigned long long)g_pfb_again);
+        g_pfb_backoff_logged = g_pfb_backoff_skip;
+        VLOG("texture pool reads: %llu readbacks (%llu put off, every slot waiting; %llu skipped by backoff, stride %u), %llu IDs read in them, %llu slots made for a read (%llu images made, %.1f MiB, %llu of them for an ID made before: evicted and read again)",
+             (unsigned long long)g_pfb_nrb, (unsigned long long)g_pfb_skip, (unsigned long long)g_pfb_backoff_skip, g_pfb_stride, (unsigned long long)g_pfb_hits, (unsigned long long)g_pfb_wants, (unsigned long long)g_pfb_made, g_pfb_made_b / 1048576.0, (unsigned long long)g_pfb_again);
     }
 }
 
@@ -3435,6 +3452,7 @@ static void treg(int id, const tex_t *t, const view_t *v, int img) {
     }
     treg_ent *e = treg_ptr(id);   // not NULL now: the chunk exists
     e->t = *t; e->has_v = v != NULL; if (v) e->v = *v; e->img = (uint8_t)img; e->pgen = nvn_pool_live(t->pool, NULL, NULL);
+    if (!img) pfb_backoff_reset_locked();
     dirty(&g_tdirty, &g_ntd, &g_tdcap, &g_tdflag, TREG_ID_LIMIT, id);
     if (id + 1 > g_tver_cap) { int n = g_tver_cap ? g_tver_cap : 1024; while (n <= id) n *= 2; if (n > (int)TREG_ID_LIMIT) n = (int)TREG_ID_LIMIT; g_tver = realloc(g_tver, (size_t)n * sizeof *g_tver); memset(g_tver + g_tver_cap, 0, (size_t)(n - g_tver_cap) * sizeof *g_tver); g_tver_cap = n; }
     if (g_tver) atomic_fetch_add_explicit(&g_tver[id], 1, memory_order_release);
