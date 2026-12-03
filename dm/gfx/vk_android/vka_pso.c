@@ -361,10 +361,11 @@ static uint64_t spv_cache_salt(void) {
 static _Atomic uint64_t g_mono_cache_bytes, g_mono_made;
 
 static char g_svar_path[1100];
+static uint64_t g_svar_cache_key;
 static vka_svar_set g_svar;
 static pthread_mutex_t g_svar_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_svar_dirty;
-static _Atomic uint64_t g_svar_loaded_n, g_svar_precompiled_n, g_svar_saved_n;
+static _Atomic uint64_t g_svar_loaded_n, g_svar_precompiled_n, g_svar_saved_n, g_retype_delta_hit;
 static uint8_t *g_pw_load; static size_t g_pw_load_len; static uint32_t g_pw_load_n;   // the loaded records, read by Boot #1 / prewarm threads (not changed after pw_load)
 enum { L_VI, L_PRE, L_FS, L_FO, L_PREFS, NLIB };
 static void vka_boot_precompile_run(const vka_shlib *L, int rw_fd, vka_gpl_shard_ent *table, uint32_t shard_count, uint64_t append_off);
@@ -728,6 +729,15 @@ static void pc_open_once(void) {
     free(data);
     unf_load();
     pw_load();
+    if (!g_gpl_cache_on && V.gpl_indep && V.vin_dyn && !vka_classic_rp() && !vka_fp_guest() &&
+        !(e && !strcmp(e, "0")) && VKA_ENV("DM_VK_SVAR_CACHE", 1)) {
+        const vka_shlib *L = vka_shader_lib();
+        const char *dir = (t && *t) ? t : (home && *home) ? home : NULL;
+        if (L && dir) {
+            uint64_t cache_key = vka_shader_lib_id() ^ spv_cache_salt();
+            vka_retype_variants_startup(L, dir, cache_key, !vka_depth_zero());
+        }
+    }
     pthread_t th;
     if (!pthread_create(&th, NULL, saver_main, NULL)) { pthread_detach(th); g_sv_up = 1; }
     pw_start();
@@ -796,8 +806,9 @@ static size_t svar_and_retype_save_locked(void) {
         free(d);
     }
 
-    if (want_svar && retype_ok && g_svar_path[0] && g_gpl_hdr.dmsh_vk_lib_hash && (!count || snap)) {
-        if (vka_svar_manifest_save_atomic(g_svar_path, g_gpl_hdr.dmsh_vk_lib_hash, snap, count)) {
+    uint64_t svar_key = g_svar_cache_key ? g_svar_cache_key : g_gpl_hdr.dmsh_vk_lib_hash;
+    if (want_svar && retype_ok && g_svar_path[0] && svar_key && (!count || snap)) {
+        if (vka_svar_manifest_save_atomic(g_svar_path, svar_key, snap, count)) {
             atomic_store_explicit(&g_svar_saved_n, count, memory_order_relaxed);
         } else {
             atomic_store_explicit(&g_svar_dirty, 1, memory_order_relaxed);
@@ -888,8 +899,11 @@ static void save_now(void) {
             else { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 2) VRED("pipeline cache not written to %s", g_pc_path); free(d); d = NULL; n = 0; }   // (the copy is freed: it was dropped unfreed)
         }
     }
+    size_t ret_n = g_pc_retype ? svar_and_retype_save_locked() : 0;
     int keys = pw_save();
     uint64_t dt = now_ns() - t; atomic_fetch_add(&g_save_ns_total, dt);
+    if (ret_n) VLOG("delta retype cache: %zu bytes written to %s (%u variants), %.0f ms (on the saver thread)",
+                    ret_n, g_retype_cache_path, (unsigned)atomic_load_explicit(&g_svar_saved_n, memory_order_relaxed), dt / 1e6);
     if (d || keys > 0 || (g_gpl_cache_on && n)) VLOG("pipeline cache: %zu bytes written to %s (%llu pipelines made this run), prewarm list %d keys, %.0f ms (on the saver thread)", n,
                                                     g_gpl_cache_on ? (g_mono_cache_path[0] ? g_mono_cache_path : g_retype_cache_path) : g_pc_path[0] ? g_pc_path : "(none)",
                                                     (unsigned long long)made, keys, dt / 1e6);
@@ -903,6 +917,7 @@ static void svar_record(const vka_svar_rec *rec) {
     if (added) {
         atomic_store_explicit(&g_svar_dirty, 1, memory_order_relaxed);
         atomic_store_explicit(&g_retype_dirty, 1, memory_order_relaxed);
+        vka_pso_save(2);   // schedule fast background flush of new variant + delta cache
     }
 }
 static void pso_pin_bg(int allow_mid) {
@@ -936,20 +951,19 @@ static void *saver_main(void *a) {
 // 20 s of a run was lost when the process was stopped or killed, and the next run made it again on the frame path: Ocarina of Time's compute pipeline 3d0d6d61bb9076e7,
 // 3.1 s in run p-sys1 five seconds after its last save, 2.3 s again in the warm run after it (2026-11-08)
 void vka_pso_save(int force) {
-    if (!g_pc && !g_gpl_cache_on) return;
+    if (!g_pc && !g_gpl_cache_on && !g_pc_retype) return;
     if (atomic_load_explicit(&g_pre_active, memory_order_relaxed)) {
         if (force == 1) atomic_store_explicit(&g_pre_checkpoint_want, 1, memory_order_release);
         return;
     }
     uint64_t t = now_ns();
+    int svar_dirty = atomic_load_explicit(&g_svar_dirty, memory_order_relaxed) ||
+                     atomic_load_explicit(&g_retype_dirty, memory_order_relaxed);
     if (g_gpl_cache_on) {
-        int dirty = atomic_load_explicit(&g_svar_dirty, memory_order_relaxed) ||
-                    atomic_load_explicit(&g_retype_dirty, memory_order_relaxed) ||
-                    atomic_load_explicit(&g_mono_dirty, memory_order_relaxed) ||
-                    pw_dirty();
+        int dirty = svar_dirty || atomic_load_explicit(&g_mono_dirty, memory_order_relaxed) || pw_dirty();
         if (!dirty && force != 1) return;
         if (force != 1) {
-            int s = force == 2 ? VKA_ENV("DM_VK_PCACHE_SAVE_SLOW_S", 3) : VKA_ENV("DM_VK_PCACHE_SAVE_S", 20);
+            int s = force == 2 ? (svar_dirty ? VKA_ENV("DM_VK_SVAR_SAVE_S", 3) : VKA_ENV("DM_VK_PCACHE_SAVE_SLOW_S", 3)) : VKA_ENV("DM_VK_PCACHE_SAVE_S", 20);
             if (s < 1) s = 1;
             if (t - g_save_ns < (uint64_t)s * 1000000000ull) return;
             g_save_ns = t;
@@ -957,8 +971,8 @@ void vka_pso_save(int force) {
         }
     } else if (force != 1) {
         uint64_t made = __atomic_load_n(&g_made, __ATOMIC_RELAXED);
-        if (made == g_saved_at) return;
-        int s = force == 2 ? VKA_ENV("DM_VK_PCACHE_SAVE_SLOW_S", 3) : VKA_ENV("DM_VK_PCACHE_SAVE_S", 20); if (s < 1) s = 1;
+        if (made == g_saved_at && !svar_dirty) return;
+        int s = force == 2 ? (svar_dirty ? VKA_ENV("DM_VK_SVAR_SAVE_S", 3) : VKA_ENV("DM_VK_PCACHE_SAVE_SLOW_S", 3)) : VKA_ENV("DM_VK_PCACHE_SAVE_S", 20); if (s < 1) s = 1;
         if (t - g_save_ns < (uint64_t)s * 1000000000ull) return;
         g_save_ns = t;
         if (g_sv_up) { pthread_mutex_lock(&g_sv_mu); g_sv_want = 1; pthread_cond_signal(&g_sv_cv); pthread_mutex_unlock(&g_sv_mu); return; }
@@ -1481,11 +1495,13 @@ static VkPipeline lib_make(int kind, const void *key, size_t klen, VkGraphicsPip
     int from_shard_local = 0, has_cache = 0, settled = 0;
     // A retyped L_PRE / L_FS stage probes g_pc_retype, then the shader's Boot #1 mini-shard,
     // both cache-only. Non-retyped stages keep the single-cache path below.
-    if (use_cache && pc_override && pc_override == g_pc_retype && g_gpl_cache_on && V.cache_ctl &&
+    if (use_cache && pc_override && pc_override == g_pc_retype && V.cache_ctl &&
         (kind == L_PRE || kind == L_FS)) {
         r = retype_probe_gfx(ci, g_pc_retype, &p);              // 1: delta retype cache
-        if (r == VK_SUCCESS && p) { settled = 1; has_cache = 1; }
-        else {
+        if (r == VK_SUCCESS && p) {
+            atomic_fetch_add_explicit(&g_retype_delta_hit, 1, memory_order_relaxed);
+            settled = 1; has_cache = 1;
+        } else if (g_gpl_cache_on) {
             p = VK_NULL_HANDLE;
             VkPipelineCache shard_pc = shard_pc_acquire(shard_key, &shard_slot);
             if (shard_pc != VK_NULL_HANDLE) {
@@ -1549,7 +1565,10 @@ static VkPipeline lib_make(int kind, const void *key, size_t klen, VkGraphicsPip
     pthread_cond_broadcast(&g_lib_cv);
     pthread_mutex_unlock(&g_mu);
     if (r) { if (refused) *refused = r; static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("graphics pipeline library (%s): %d; the whole pipeline is made instead", g_lib_name[kind], r); }
-    else if (ms_ > 50) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 100) VLOG("graphics pipeline library (%s) took %.0f ms", g_lib_name[kind], ms_); }
+    else {
+        if (ms_ > 50) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 100) VLOG("graphics pipeline library (%s) took %.0f ms", g_lib_name[kind], ms_); }
+        if (!cache_only && ms_ > 500) vka_pso_save(2);
+    }
     return p;
 }
 // Each library names only the dynamic states of its own part (the Adreno 840's driver refused a pre-rasterization library given the whole list, VK_ERROR_UNKNOWN);
@@ -2251,6 +2270,7 @@ static void *svar_pre_worker(void *arg_) {
 
 static void vka_retype_variants_startup(const vka_shlib *L, const char *dir, uint64_t lib_hash, int gl_depth) {
     if (!L || !dir || !*dir) return;
+    g_svar_cache_key = lib_hash;
     if (vka_svar_manifest_filename(g_svar_path, sizeof g_svar_path, dir, DM_GAME_ID, lib_hash) < (int)sizeof g_svar_path) {
         const char *bn = strrchr(g_svar_path, '/');
         int pruned = vka_svar_manifest_prune_stale(dir, DM_GAME_ID, bn ? bn + 1 : g_svar_path);
@@ -2768,7 +2788,8 @@ void vka_pso_telemetry_line(char *out, size_t n) {
     // mini-shard rehydration probe, not to the delta retype cache's own telemetry struct.
     size_t used = strlen(out);
     if (used + 1 < n)
-        snprintf(out + used, n - used, " retype_shard_hit=%llu retype_shard_miss=%llu",
+        snprintf(out + used, n - used, " retype_delta_hit=%llu retype_shard_hit=%llu retype_shard_miss=%llu",
+                 (unsigned long long)atomic_load_explicit(&g_retype_delta_hit, memory_order_relaxed),
                  (unsigned long long)atomic_load_explicit(&g_retype_shard_hit, memory_order_relaxed),
                  (unsigned long long)atomic_load_explicit(&g_retype_shard_miss, memory_order_relaxed));
 }
@@ -3561,9 +3582,10 @@ static void cs_build(gval *g, vka_shader *cs, const vka_layout *lay, VkShaderMod
     } else if (!csm) { r = VK_ERROR_INITIALIZATION_FAILED; }
     else {
         int bs = build_begin("compute pipeline", cs->key, 0);
-        if ((umask | smask) && g_pc_retype && pc_use == g_pc_retype && g_gpl_cache_on && V.cache_ctl) {
+        if ((umask | smask) && g_pc_retype && pc_use == g_pc_retype && V.cache_ctl) {
             r = retype_probe_cs(&ci, g_pc_retype, &p);                  // 1: delta retype cache
-            if (r != VK_SUCCESS || !p) {
+            if (r == VK_SUCCESS && p) atomic_fetch_add_explicit(&g_retype_delta_hit, 1, memory_order_relaxed);
+            else if (g_gpl_cache_on) {
                 p = VK_NULL_HANDLE;
                 VkPipelineCache shard_pc = shard_pc_acquire(cs->key, &shard_slot);
                 if (shard_pc != VK_NULL_HANDLE) {
