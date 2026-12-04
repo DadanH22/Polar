@@ -60,6 +60,15 @@ class AutoDefaults(unittest.TestCase):
             if word and word.lower() not in row['default'].lower(): bad.append(f'{key}: advanced_settings.tsv default text does not name {word} ({row["default"]!r})')
         self.assertEqual(bad, [])
 
+    def test_turnip_ubwc_and_occlusion_precise_defaults_and_env_override(self):
+        src = (VKA / 'vka_auto.h').read_text()
+        self.assertRegex(src, r'VKA_AUTO_ADD\(t,\s*"DM_VK_UBWC",\s*2,\s*NULL\)')
+        self.assertRegex(src, r'VKA_AUTO_ADD\(t,\s*"DM_VK_OCCLUSION_PRECISE",\s*0,\s*NULL\)')
+        tex_calls = [d for k, d in env_calls((VKA / 'vka_tex.c').read_text()) if k == 'DM_VK_UBWC']
+        oq_calls = [d for k, d in env_calls((VKA / 'vka_exec.c').read_text()) if k == 'DM_VK_OCCLUSION_PRECISE']
+        self.assertTrue(tex_calls and all('VK_DRIVER_ID_MESA_TURNIP' in d and '? 2 : 1' in d for d in tex_calls), tex_calls)
+        self.assertTrue(len(oq_calls) == 2 and all('VK_DRIVER_ID_MESA_TURNIP' in d and '? 0 : 1' in d for d in oq_calls), oq_calls)
+
     def test_env_calls_parser(self):
         t = 'x = VKA_ENV("DM_VK_A", f(V.driver_id == 1)) + VKA_ENVF("DM_VK_B", 2.0);'
         self.assertEqual(list(env_calls(t)), [('DM_VK_A', ' f(V.driver_id == 1)'), ('DM_VK_B', ' 2.0')])

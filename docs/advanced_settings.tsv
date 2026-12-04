@@ -636,7 +636,7 @@ DM_VK_NDSR	developer	Graphics			text			both
 DM_VK_NDSR_INPUT	developer	Graphics			text			both							
 DM_VK_NDSR_SHARP	developer	Graphics			text			both							
 DM_VK_OCCLUSION	developer	Graphics			text			both							
-DM_VK_OCCLUSION_PRECISE	developer	Graphics			text			both							
+DM_VK_OCCLUSION_PRECISE	developer	Graphics			text		Off with Turnip, on with other drivers	both							
 DM_VK_ONE_LANE	developer	Graphics			text		The game profile's one-lane shaders with Qualcomm's driver, none with others	both							
 DM_VK_ONE_LANE_BASE	developer	Graphics			text			both							
 DM_VK_OQ_SPLIT_PASS	developer	Diagnostics			text		1 with Qualcomm's driver when the game profile asks for it, 0 otherwise	both							
@@ -765,7 +765,7 @@ DM_VK_TSCAL	developer	Diagnostics			text			both
 DM_VK_TS_LOG	developer	Diagnostics			text			both							
 DM_VK_TS_TICK	developer	Graphics			text			both							
 DM_VK_TU_UBWC_HINT	developer	Graphics			text			both							
-DM_VK_UBWC	developer	Graphics			text		Off with Turnip, on with other drivers	both							
+DM_VK_UBWC	developer	Graphics			text		Selective (2) with Turnip, on (1) with other drivers	both							
 DM_VK_UB_DEFER	developer	Graphics			text			both							
 DM_VK_UB_PEEK	developer	Diagnostics			text			both							
 DM_VK_UB_PEEK_AT	developer	Diagnostics			text			both							
