@@ -203,6 +203,26 @@ static int g_zwant;   // (under g_tmu) img_create_ may make a zero-shared image:
 static int g_gpu_only_hint;   // (under g_tmu) preserves GPU-only status across img_own() and vka_tex_get() when zshare is skipped or upgraded
 static int g_force_mutable;   // (under g_tmu) force fl.any=1 when recreating an incompatible UBWC image as mutable fallback
 static _Atomic uint64_t g_ubwc2_single, g_ubwc2_fmtlist, g_ubwc2_mut, g_ubwc2_fallback;
+static _Atomic uint64_t g_ubwc2_rej_force, g_ubwc2_rej_not_gpu, g_ubwc2_rej_comp, g_ubwc2_rej_no_att;
+static _Atomic uint64_t g_ubwc2_rej_storage, g_ubwc2_rej_msaa, g_ubwc2_rej_learned, g_ubwc2_rej_twin;
+static void ubwc2_log_stats(void) {
+    uint64_t n_s = atomic_load_explicit(&g_ubwc2_single, memory_order_relaxed);
+    uint64_t n_fl = atomic_load_explicit(&g_ubwc2_fmtlist, memory_order_relaxed);
+    uint64_t n_on = n_s + n_fl;
+    uint64_t n_mut = atomic_load_explicit(&g_ubwc2_mut, memory_order_relaxed);
+    VLOG("DM_VK_UBWC=2: %llu colour targets with UBWC (%llu single-format, %llu via format-list), %llu stayed mutable, %llu fallbacks "
+         "(why mutable: not_gpu %llu, comp %llu, no_att %llu, storage %llu, msaa %llu, learned %llu, twin %llu, force %llu)",
+         (unsigned long long)n_on, (unsigned long long)n_s, (unsigned long long)n_fl,
+         (unsigned long long)n_mut, (unsigned long long)atomic_load_explicit(&g_ubwc2_fallback, memory_order_relaxed),
+         (unsigned long long)atomic_load_explicit(&g_ubwc2_rej_not_gpu, memory_order_relaxed),
+         (unsigned long long)atomic_load_explicit(&g_ubwc2_rej_comp, memory_order_relaxed),
+         (unsigned long long)atomic_load_explicit(&g_ubwc2_rej_no_att, memory_order_relaxed),
+         (unsigned long long)atomic_load_explicit(&g_ubwc2_rej_storage, memory_order_relaxed),
+         (unsigned long long)atomic_load_explicit(&g_ubwc2_rej_msaa, memory_order_relaxed),
+         (unsigned long long)atomic_load_explicit(&g_ubwc2_rej_learned, memory_order_relaxed),
+         (unsigned long long)atomic_load_explicit(&g_ubwc2_rej_twin, memory_order_relaxed),
+         (unsigned long long)atomic_load_explicit(&g_ubwc2_rej_force, memory_order_relaxed));
+}
 _Static_assert(VKF_POOL_CPU_NO_ACCESS == NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS && VKF_TARGET_2D == NVN_TEXTURE_TARGET_2D, "vka_famshare pool/target constants");
 _Static_assert(VKF_TEX_DISPLAY == NVN_TEXTURE_FLAGS_DISPLAY && VKF_TEX_VIDEO_DECODE == NVN_TEXTURE_FLAGS_VIDEO_DECODE && VKF_TEX_IMAGE == NVN_TEXTURE_FLAGS_IMAGE
                && VKF_TEX_COMPRESSIBLE == NVN_TEXTURE_FLAGS_COMPRESSIBLE && VKF_TEX_LINEAR == NVN_TEXTURE_FLAGS_LINEAR && VKF_TEX_SPARSE == NVN_TEXTURE_FLAGS_SPARSE
@@ -615,33 +635,37 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
         int lnx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE);
         pthread_mutex_unlock(&g_vlmu);
         int gpu_only = (g_zwant || g_gpu_only_hint) && !res && !(d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET));
+        int allow_storage = VKA_ENV("DM_VK_UBWC_STORAGE", 1) != 0;
+        int has_att = (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+        int has_stor = (u & VK_IMAGE_USAGE_STORAGE_BIT) != 0 || (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0;
+        int comp = compressed(f);
         int umode = g_force_mutable ? 0 :
-                    vkfl_ubwc2_mode(1, gpu_only, compressed(f), (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0,
-                                    (u & VK_IMAGE_USAGE_STORAGE_BIT) != 0 || (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0,
+                    vkfl_ubwc2_mode(1, gpu_only, comp, has_att, allow_storage ? 0 : has_stor,
                                     (uint32_t)f->vk, (uint32_t)alt, fl_on, im->samples, lnx);
         if (umode == 1) {
-            uint64_t n_s = atomic_fetch_add_explicit(&g_ubwc2_single, 1, memory_order_relaxed) + 1;
-            uint64_t n_fl = atomic_load_explicit(&g_ubwc2_fmtlist, memory_order_relaxed);
-            uint64_t n_on = n_s + n_fl;
-            if ((n_on >= 8 && !(n_on & (n_on - 1))) || !(n_on % 256))
-                VLOG("DM_VK_UBWC=2: %llu colour targets with UBWC (%llu single-format, %llu via format-list), %llu stayed mutable, %llu fallbacks",
-                     (unsigned long long)n_on, (unsigned long long)n_s, (unsigned long long)n_fl,
-                     (unsigned long long)atomic_load_explicit(&g_ubwc2_mut, memory_order_relaxed),
-                     (unsigned long long)atomic_load_explicit(&g_ubwc2_fallback, memory_order_relaxed));
+            uint64_t n_on = atomic_fetch_add_explicit(&g_ubwc2_single, 1, memory_order_relaxed) + 1 +
+                            atomic_load_explicit(&g_ubwc2_fmtlist, memory_order_relaxed);
+            if ((n_on >= 8 && !(n_on & (n_on - 1))) || !(n_on % 256)) ubwc2_log_stats();
         } else if (umode == 2) {
             im->fl.alt = (uint32_t)alt;
             nfl = vkfl_entries(&im->fl, (uint32_t)f->vk, fls);
-            uint64_t n_fl = atomic_fetch_add_explicit(&g_ubwc2_fmtlist, 1, memory_order_relaxed) + 1;
-            uint64_t n_s = atomic_load_explicit(&g_ubwc2_single, memory_order_relaxed);
-            uint64_t n_on = n_s + n_fl;
-            if ((n_on >= 8 && !(n_on & (n_on - 1))) || !(n_on % 256))
-                VLOG("DM_VK_UBWC=2: %llu colour targets with UBWC (%llu single-format, %llu via format-list), %llu stayed mutable, %llu fallbacks",
-                     (unsigned long long)n_on, (unsigned long long)n_s, (unsigned long long)n_fl,
-                     (unsigned long long)atomic_load_explicit(&g_ubwc2_mut, memory_order_relaxed),
-                     (unsigned long long)atomic_load_explicit(&g_ubwc2_fallback, memory_order_relaxed));
+            uint64_t n_on = atomic_fetch_add_explicit(&g_ubwc2_fmtlist, 1, memory_order_relaxed) + 1 +
+                            atomic_load_explicit(&g_ubwc2_single, memory_order_relaxed);
+            if ((n_on >= 8 && !(n_on & (n_on - 1))) || !(n_on % 256)) ubwc2_log_stats();
         } else {
             im->fl.any = 1;
-            atomic_fetch_add_explicit(&g_ubwc2_mut, 1, memory_order_relaxed);
+            if (g_force_mutable) atomic_fetch_add_explicit(&g_ubwc2_rej_force, 1, memory_order_relaxed);
+            else if (!gpu_only) atomic_fetch_add_explicit(&g_ubwc2_rej_not_gpu, 1, memory_order_relaxed);
+            else if (comp) atomic_fetch_add_explicit(&g_ubwc2_rej_comp, 1, memory_order_relaxed);
+            else if (!has_att) atomic_fetch_add_explicit(&g_ubwc2_rej_no_att, 1, memory_order_relaxed);
+            else if (!allow_storage && has_stor) atomic_fetch_add_explicit(&g_ubwc2_rej_storage, 1, memory_order_relaxed);
+            else if (im->samples != 1) atomic_fetch_add_explicit(&g_ubwc2_rej_msaa, 1, memory_order_relaxed);
+            else if (lnx != 0) atomic_fetch_add_explicit(&g_ubwc2_rej_learned, 1, memory_order_relaxed);
+            else atomic_fetch_add_explicit(&g_ubwc2_rej_twin, 1, memory_order_relaxed);
+            uint64_t n_mut = atomic_fetch_add_explicit(&g_ubwc2_mut, 1, memory_order_relaxed) + 1;
+            uint64_t n_on = atomic_load_explicit(&g_ubwc2_single, memory_order_relaxed) +
+                            atomic_load_explicit(&g_ubwc2_fmtlist, memory_order_relaxed);
+            if (!n_on && (n_mut == 8 || n_mut == 64 || (n_mut >= 256 && !(n_mut % 256)))) ubwc2_log_stats();
         }
     } else if (ubwc == 1) {
         if (f->kind <= 2) { VkFormat x[VKFL_MAX]; pthread_mutex_lock(&g_vlmu); im->fl.nx = vl_formats(f->vk, im->w, im->h, (d->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0, x, VL_PER_IMAGE); pthread_mutex_unlock(&g_vlmu); for (int k = 0; k < im->fl.nx; k++) im->fl.x[k] = (uint32_t)x[k]; }   // learned view formats
@@ -1661,7 +1685,7 @@ static int img_own(vka_img *im, VkCommandBuffer cb) {   // caller holds g_tmu; 1
     tex_t t = {0}; t.serial = im->serial; t.mem = (uint8_t *)im->mem; t.d = im->d; t.L = im->L;
     if (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;   // (made with storage use, or upgraded to it)
     VkCommandBuffer ucb = !vka_scr_up && !ds_here(im, cb) && cb && cb == vka_rp_cb() && vka_up_on() ? vka_up_begin() : VK_NULL_HANDLE, rc = ucb ? ucb : cb;
-    g_gpu_only_hint = !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(im->d.flags & NVN_TEXTURE_FLAGS_IMAGE);
+    g_gpu_only_hint = 1;
     vka_img *n = rc ? img_create(&t, &im->f, im->base) : NULL;   // (g_zwant is 0: memory of its own)
     g_gpu_only_hint = 0;
     if (!n) { if (ucb) vka_up_end();
@@ -2439,7 +2463,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
             mode = first_mode(t, &f, cpuw_take(t->serial, 0));
             soft = !base && !bc_src && soft_want(t, &f, mode);
             g_zwant = !bc_src && mode == ST_ZERO && !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE);   // (size: vkz_candidate)
-            g_gpu_only_hint = g_zwant;
+            g_gpu_only_hint = !bc_src && mode == ST_ZERO;
             im = img_create(t, &f, soft ? soft_levels(d_levels_of(t)) : base);
             g_gpu_only_hint = 0;
             g_zwant = 0;
