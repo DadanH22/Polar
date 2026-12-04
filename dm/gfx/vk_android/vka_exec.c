@@ -374,7 +374,7 @@ static void oq_stats(char *b, size_t n, double frames) {   // every 300 frames w
 // TRANSFER_WRITE -> CONDITIONAL_RENDERING_READ barrier, and brackets in-flight occlusion-conditional blocks inside render
 // passes / around dispatches so occluded geometry is discarded cleanly on the GPU.
 static struct {
-    int init, ok;
+    int init, ok, seen, need_copy;
     VkBuffer buf;
     VkDeviceMemory mem;
     PFN_vkCmdBeginConditionalRenderingEXT begin;
@@ -416,7 +416,7 @@ static int cr_init(void) {
         if (CR.mem) { vk.vkFreeMemory(V.dev, CR.mem, NULL); CR.mem = VK_NULL_HANDLE; }
         return 0;
     }
-    CR.copied_hi = g_oq_head;
+    CR.copied_hi = g_oq_head > OQ_N ? g_oq_head - OQ_N : 0;
     CR.ok = 1;
     VLOG("conditional rendering buffer: %u KiB allocated (%s)", (unsigned)(OQ_N * 4 / 1024),
          cr_enabled() ? "DM_VK_CONDITIONAL_RENDER=1" : "DM_VK_CONDITIONAL_RENDER=0");
@@ -442,9 +442,25 @@ static void cr_copy_range(uint64_t q0, uint64_t q1) {
     vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT, 0, 0, NULL, 1, &bm, 0, NULL);
 }
 void vka_cr_after_pass(void) {
-    if (!CR.ok || !g_cb || g_oq != 1 || g_oq_open || g_oq_head <= CR.copied_hi) return;
-    cr_copy_range(CR.copied_hi, g_oq_head);
+    if (!CR.ok || !CR.seen || !CR.need_copy || !g_cb || g_oq != 1 || g_oq_open) return;
+    if (g_oq_head > CR.copied_hi) cr_copy_range(CR.copied_hi, g_oq_head);
     CR.copied_hi = g_oq_head;
+    CR.need_copy = 0;
+}
+static int cr_peek_oq(uint64_t q, uint64_t *val) {
+    if (!VKA_ENV("DM_VK_CR_CPU_PEEK", 1) || !OQ.get || !OQ.pool || q >= g_oq_head) return 0;
+    if (pthread_mutex_trylock(&g_oq_mu) != 0) return 0;
+    int ok = 0;
+    uint64_t ready = atomic_load_explicit(&g_oq_ready, memory_order_acquire);
+    uint64_t min_live = ready > OQ_N ? ready - OQ_N : 0;
+    if (q >= min_live && q < g_oq_head) {
+        uint64_t res[2] = {0, 0};
+        VkResult r = OQ.get(V.dev, OQ.pool, (uint32_t)(q % OQ_N), 1, sizeof res, res, sizeof res,
+                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (r == VK_SUCCESS && res[1] != 0) { *val = res[0]; ok = 1; }
+    }
+    pthread_mutex_unlock(&g_oq_mu);
+    return ok;
 }
 static void cr_emit_begin(void) {
     if (!CR.ok || !CR.want || CR.in_cb || !g_cb) return;
@@ -869,7 +885,7 @@ void vka_rp_sub_begin(void) {
     g_chunk_draws = VKA_ENV("DM_VK_CHUNK", 150);   // live: from the next submission
     g_chunk_pass = VKA_ENV("DM_VK_CHUNK_PASS", 600);   // live: from the next submission (600 reduces Adreno TBDR mid-pass GMEM store+load roundtrips)
     if (g_oq == 1) OQ.precise = OQ.has_precise && VKA_ENV("DM_VK_OCCLUSION_PRECISE", V.driver_id == VK_DRIVER_ID_MESA_TURNIP ? 0 : 1);   // live: from the next submission (0 on Turnip by default)
-    CR.in_cb = 0; CR.want = 0;   // fresh submission command buffer
+    CR.in_cb = 0; CR.want = 0; CR.need_copy = 0;   // fresh submission command buffer
     g_partlog = VKA_ENV("DM_VK_PARTLOG", 0);
     g_nx = 0; g_chunk_d0 = g_stat_draws;
     g_t_begin += now_ns() - tb0;
@@ -955,7 +971,7 @@ static inline void chunk_check(void) {
             if (nd >= (uint32_t)gs) { vka_rp_end(); ob = 1; } else { nd++; ob = 0; }
         } else ob = 1;
     }
-    if (!g_cb || g_nx >= NCHUNK) return;   // no part left: chunk() would do nothing and leave the draw count, so every later draw would end its pass
+    if (!g_cb || g_nx >= NCHUNK || CR.want) return;   // no part left, or conditional render active: avoid splitting mid-block into extra part submits
     uint64_t in = g_stat_draws - g_chunk_d0;
     if (g_chunk_draws > 0 && in >= (uint64_t)g_chunk_draws && vka_rp_split_ok(&S.rt, S.has_rt)) { vka_rp_end(); chunk(); return; }
     int cp = g_chunk_pass;
@@ -2131,6 +2147,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = g_cur_fence ? g_cur_fence : vka_fence_last() + 1; s->fenced = 1; break; }   // the fence this submission commits with
         case OP_RENDER_COND: { const p_render_cond *rc = a;
             cr_clear();
+            CR.seen = 1;
             if (rc->mode == 2) { S.rc_skip = 0; break; }
             if (rc->mode == 3) { S.rc_skip = (DM_GAME_RENDER_COND || cr_enabled()) ? 1 : 0; break; }
             int gpu_on = cr_enabled() && V.cond_render;
@@ -2156,27 +2173,35 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
                     }
                 }
             }
-            // GPU-side conditional rendering for in-flight single-query occlusion deltas
-            if (gpu_on && g_cb && g_oq == 1 && cr_init()) {
+            // Extract single-query index and originating submission for non-blocking host peek or GPU conditional rendering
+            if (g_oq == 1) {
                 const rc_ent *e0 = rcm_find(rc->addr), *e1 = rcm_find(rc->addr + 16);
-                uint64_t q = UINT64_MAX;
+                uint64_t q = UINT64_MAX, q_sub = UINT64_MAX;
                 if (e0 && e0->kind == RCK_OQ && e0->oq_fresh && !e0->oq_lost && e0->oq_q1 == e0->oq_q0 + 1 && !e1) {
-                    uint64_t y = 1; if (vka_read(rc->addr + 16, &y, 8) && y == 0) q = e0->oq_q0;
+                    uint64_t y = 1; if (vka_read(rc->addr + 16, &y, 8) && y == 0) { q = e0->oq_q0; q_sub = e0->sub; }
                 } else if (e0 && e1 && e0->kind == RCK_OQ && e1->kind == RCK_OQ && !e1->oq_fresh && !e1->oq_lost &&
                            e1->oq_q0 == e0->oq_q1 && e1->oq_q1 == e1->oq_q0 + 1) {
-                    q = e1->oq_q0;
+                    q = e1->oq_q0; q_sub = e1->sub;
                 } else if (e1 && e1->kind == RCK_OQ && e1->oq_fresh && !e1->oq_lost && e1->oq_q1 == e1->oq_q0 + 1 && !e0) {
-                    uint64_t x = 1; if (vka_read(rc->addr, &x, 8) && x == 0) q = e1->oq_q0;
+                    uint64_t x = 1; if (vka_read(rc->addr, &x, 8) && x == 0) { q = e1->oq_q0; q_sub = e1->sub; }
                 }
-                if (q != UINT64_MAX && q + OQ_N > g_oq_head) {
+                uint64_t qv = 0;
+                if (!DM_GAME_RENDER_COND && q != UINT64_MAX && q_sub < g_n_sub && cr_peek_oq(q, &qv)) {
+                    S.rc_skip = (rc->mode ? qv == 0 : qv != 0);
+                    if (S.rc_skip) g_cr_cpu_skip++; else g_cr_cpu_draw++;
+                    break;
+                }
+                // GPU-side conditional rendering for in-flight single-query occlusion deltas
+                if (gpu_on && g_cb && cr_init() && q != UINT64_MAX && q + OQ_N > g_oq_head) {
                     S.rc_skip = 0;
                     CR.want = 1;
                     CR.want_q = q;
                     CR.want_flags = (rc->mode == 0) ? VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT : 0;
                     g_cr_gpu++;
                     if (q >= CR.copied_hi) {
+                        CR.need_copy = 1;
                         if (vka_rp_is_open()) vka_rp_end();
-                        else vka_cr_after_pass();
+                        vka_cr_after_pass();
                     }
                     if (vka_rp_is_open() && q < CR.copied_hi) cr_emit_begin();
                     break;
@@ -2208,7 +2233,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
                           if (!S.rc_skip && g_cb) { p_draw_idx t; g_stat_draws++; mdx_before_draw(p, NULL); memu_before_draw(p, NULL); if (!vka_rp_is_open()) tbdr_pass_scan(p); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
                           vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, NULL, draw_idx_rec(a, h.size, &t)); oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
         case OP_DISPATCH: mdx_write(); vka_rp_discard_clear_all(); if (!S.rc_skip && g_cb) {
-            if (CR.ok && CR.want && CR.want_q >= CR.copied_hi) vka_cr_after_pass();
+            if (CR.ok && CR.want && CR.want_q >= CR.copied_hi) { CR.need_copy = 1; vka_cr_after_pass(); }
             int cr_d = CR.ok && CR.want && !CR.in_cb && CR.want_q < CR.copied_hi && CR.want_q + OQ_N > g_oq_head;
             if (cr_d) cr_emit_begin();
             vka_dispatch(&S.d, a);
