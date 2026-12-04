@@ -1237,7 +1237,6 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
     }
     if (!R.classic) vk.vkCmdBeginRendering(g_cb, &ri);
     R.on = 1; vka_n_rp++; if (g_dyn_filter == 2) vka_dyn_invalidate();   // DM_VK_DYN_FILTER=2: the dynamic state set again at each pass (bisect)
-    vka_cr_pass_begin();
     g_zdir = 0;
     if (dp) { g_zs.npb++; if (dp->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) g_zs.nlc++; for (int k = 0; k < nlate; k++) if (late[k]->asp & VK_IMAGE_ASPECT_DEPTH_BIT) g_zs.ncl++; }
     g_rtl_pass = rtl_size(w, h); g_rtl_d = 0; g_rtl_skipped = 0;
@@ -1262,6 +1261,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
                                            (unsigned long long)rt->depth->serial, R.df, dp->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "CLEAR" : "LOAD", nlate, n, sp != NULL, R.classic ? "render pass" : "dynamic rendering"); }
     for (int k = 0; k < nlate; k++) { VkClearAttachment c = {late[k]->asp, late[k]->ci >= 0 ? (uint32_t)late[k]->ci : 0, late[k]->in}; VkClearRect cr = {late[k]->rc, 0, layers}; vk.vkCmdClearAttachments(g_cb, 1, &c, 1, &cr); }
     PC.n = 0;
+    vka_cr_pass_begin();
     return 1;
 }
 int vka_pass_keep(void) { return g_pass_keep; }
@@ -3160,9 +3160,22 @@ void vka_draw(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_scissor *sc
     static int tick;
     if (!g_prof_all && (g_prof_every <= 0 || ++tick < g_prof_every)) { draw_body(d, rt, has_rt, sc, has_sc, dw, di); return; }
     tick = 0; g_prof = 1; g_pt_ph = -1;
+    uint64_t pt0[9], ps0[6];
+    int sample_only = !g_prof_all && g_prof_every > 1;
+    if (sample_only) { memcpy(pt0, g_pt, sizeof pt0); memcpy(ps0, g_ps, sizeof ps0); }
     uint64_t t0 = cntvct();
     draw_body(d, rt, has_rt, sc, has_sc, dw, di);
-    g_pt_tot += cntvct() - t0; g_pt_n++; g_prof = g_prof_all;
+    uint64_t dt = cntvct() - t0;
+    if (sample_only) {
+        static uint64_t out_thr;
+        if (!out_thr) { uint64_t f; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); out_thr = f ? f / 500 : UINT64_MAX; }
+        if (dt > out_thr) {   // exclude synchronous pipeline-compile / stall outliers from 1-in-N draw extrapolation
+            memcpy(g_pt, pt0, sizeof pt0); memcpy(g_ps, ps0, sizeof ps0);
+            g_prof = g_prof_all;
+            return;
+        }
+    }
+    g_pt_tot += dt; g_pt_n++; g_prof = g_prof_all;
 }
 // Lower vegetation detail removes only the profile's reviewed mesh draws.
 static int vegetation_cut(const vka_dstate *d, vka_shader *const *sh) {

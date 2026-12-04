@@ -295,7 +295,7 @@ static VkPipelineCache g_pc; static char g_pc_path[1024], g_pw_path[1100], g_pw_
 static uint64_t g_ngfx, g_ncs, g_nfail, g_ncs_over, g_create_ns, g_frame_made;   // all pipelines made (frame path, background and prewarm); g_frame_made / g_create_ns: on the frame path only
 static uint64_t g_probe_hit, g_probe_miss, g_probe_miss_ns;          // GPL: the cache-only try before a link (VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
 static _Atomic uint64_t g_save_ns_total, g_hy_draws, g_pw_wait_ns;
-static void pw_load(void); static void pw_start(void); static int pw_save(void); static int pw_dirty(void); static void unf_load(void); static void heavy_load(void);
+static void pw_load(void); static void pw_start(void); static int pw_save(int *total_out); static int pw_dirty(void); static void unf_load(void); static void heavy_load(void);
 static void *saver_main(void *a);
 static pthread_mutex_t g_save_mu = PTHREAD_MUTEX_INITIALIZER;   // one save at a time (the saver thread, a forced save)
 static pthread_mutex_t g_sv_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_sv_cv = PTHREAD_COND_INITIALIZER; static int g_sv_want, g_sv_up;
@@ -866,13 +866,15 @@ static void save_now(void) {
         // variant manifest + delta retype VkPipelineCache + monolithic optimization cache independently.
         size_t ret_n = svar_and_retype_save_locked();
         size_t mono_n = mono_cache_save_locked();
-        int keys = pw_save();
+        int pw_total = 0;
+        int keys = pw_save(&pw_total);
         uint64_t dt = now_ns() - t; atomic_fetch_add(&g_save_ns_total, dt);
         if (ret_n) VLOG("delta retype cache: %zu bytes written to %s (%u variants), %.0f ms (on the saver thread)",
                         ret_n, g_retype_cache_path, (unsigned)atomic_load_explicit(&g_svar_saved_n, memory_order_relaxed), dt / 1e6);
-        if (mono_n || keys > 0) VLOG("monolithic cache: %zu bytes written to %s (%llu pipelines made this run), prewarm list %d keys, %.0f ms (on the saver thread)",
+        if (mono_n || keys > 0) VLOG("monolithic cache: %zu bytes written to %s (%llu pipelines made this run), prewarm list %d keys%s, %.0f ms (on the saver thread)",
                                      mono_n, g_mono_cache_path[0] ? g_mono_cache_path : "(none)",
-                                     (unsigned long long)atomic_load_explicit(&g_mono_made, memory_order_relaxed), keys, dt / 1e6);
+                                     (unsigned long long)atomic_load_explicit(&g_mono_made, memory_order_relaxed), pw_total,
+                                     keys > 0 ? "" : " (unchanged)", dt / 1e6);
         return;
     } else if (g_pc && g_pc_path[0] && made != g_saved_at) {
         // The cache grows between the size query and the copy while prewarm and optimizer threads add pipelines: the copy then answers VK_INCOMPLETE with a partial
@@ -900,13 +902,14 @@ static void save_now(void) {
         }
     }
     size_t ret_n = g_pc_retype ? svar_and_retype_save_locked() : 0;
-    int keys = pw_save();
+    int pw_total = 0;
+    int keys = pw_save(&pw_total);
     uint64_t dt = now_ns() - t; atomic_fetch_add(&g_save_ns_total, dt);
     if (ret_n) VLOG("delta retype cache: %zu bytes written to %s (%u variants), %.0f ms (on the saver thread)",
                     ret_n, g_retype_cache_path, (unsigned)atomic_load_explicit(&g_svar_saved_n, memory_order_relaxed), dt / 1e6);
-    if (d || keys > 0 || (g_gpl_cache_on && n)) VLOG("pipeline cache: %zu bytes written to %s (%llu pipelines made this run), prewarm list %d keys, %.0f ms (on the saver thread)", n,
+    if (d || keys > 0 || (g_gpl_cache_on && n)) VLOG("pipeline cache: %zu bytes written to %s (%llu pipelines made this run), prewarm list %d keys%s, %.0f ms (on the saver thread)", n,
                                                     g_gpl_cache_on ? (g_mono_cache_path[0] ? g_mono_cache_path : g_retype_cache_path) : g_pc_path[0] ? g_pc_path : "(none)",
-                                                    (unsigned long long)made, keys, dt / 1e6);
+                                                    (unsigned long long)made, pw_total, keys > 0 ? "" : " (unchanged)", dt / 1e6);
     free(d);
 }
 static void svar_record(const vka_svar_rec *rec) {
@@ -1371,12 +1374,20 @@ static VkPipeline full_pipeline(pstate *P, vka_shader *const sh[VKA_NSTAGE], con
     else if (ms_ > 50) {
         static _Atomic int n;
         if (atomic_fetch_add(&n, 1) < 200) {
+            int valid = (fb_all.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0;
+            int hit = (fb_all.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
+            int all_st_hit = P->ns > 0;
+            for (uint32_t i = 0; i < P->ns; i++) {
+                if (!(fb_st[i].flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) ||
+                    !(fb_st[i].flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT)) { all_st_hit = 0; break; }
+            }
+            const char *cstate = !valid ? "?" : !hit ? "miss" : !all_st_hit ? "partial" : "hit (slow)";
             char st[160]; size_t o = 0; st[0] = 0;
             for (uint32_t i = 0; i < P->ns && o < sizeof st; i++)
                 o += (size_t)snprintf(st + o, sizeof st - o, "%s%s %.0f ms%s", i ? ", " : "", stage_name(P->ss[i].stage), (fb_st[i].flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) ? fb_st[i].duration / 1e6 : -1.0,
                                       (fb_st[i].flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) ? " (cached)" : "");
             VLOG("graphics pipeline (%s %016llx fragment %016llx) took %.0f ms%s (pipeline cache %s; %s)", P->mesh ? "mesh" : "vertex", pre ? (unsigned long long)pre->key : 0ull, sh[1] ? (unsigned long long)sh[1]->key : 0ull, ms_, how ? how : "",
-                 !(fb_all.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) ? "?" : (fb_all.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) ? "hit" : "miss", st[0] ? st : "no stage times");
+                 cstate, st[0] ? st : "no stage times");
         }
     }
     return p;
@@ -2902,9 +2913,10 @@ static void pw_load(void) {
     VLOG("prewarm list %s: %u pipeline keys (%d of earlier runs on this device, %d more from the profile's seed list%s)", g_pw_path, g_pw_load_n, own > 0 ? own : 0, seed > 0 ? seed : 0,
          !dm_vk_prewarm_seed_len ? ": the profile has none" : seed < 0 ? ": not used" : "");
 }
-static int pw_save(void) {   // the saver thread or a forced save: the list when it changed; -1 = not written
-    if (!g_pw_path[0]) return 0;
+static int pw_save(int *total_out) {   // the saver thread or a forced save: the list when it changed; 0 = unchanged (-1 = write failed); *total_out = live key count
+    if (!g_pw_path[0]) { if (total_out) *total_out = 0; return 0; }
     pthread_mutex_lock(&g_pw_mu);
+    if (total_out) *total_out = (int)g_pw_n;
     if (!g_pw_dirty) { pthread_mutex_unlock(&g_pw_mu); return 0; }
     // Records the prewarm threads found broken (a shader not in the library any more) are left out
     size_t len = 0; uint32_t n = 0; uint8_t *out = malloc(sizeof(pwhdr2) + g_pw_len);
@@ -2914,12 +2926,19 @@ static int pw_save(void) {   // the saver thread or a forced save: the list when
     int keep = VKA_ENV("DM_VK_PREWARM_KEEP", 16384); uint32_t drop = keep > 0 && good > (uint32_t)keep ? good - (uint32_t)keep : 0;
     for (size_t o = 0; o < g_pw_len;) { pwrec r; memcpy(&r, g_pw_buf + o, sizeof r); size_t sz = pw_size(&r);
         if (!r.bad) { if (drop) drop--; else { memcpy(out + sizeof(pwhdr2) + len, g_pw_buf + o, sz); len += sz; n++; } } o += sz; }
+    if (!n && g_pw_load_n > 0) {
+        g_pw_dirty = 0;
+        pthread_mutex_unlock(&g_pw_mu);
+        free(out);
+        return 0;
+    }
     g_pw_dirty = 0;
     pthread_mutex_unlock(&g_pw_mu);
     pwhdr2 h; memset(&h, 0, sizeof h); memcpy(h.magic, VKA_PW_MAGIC2, 8); h.gkey_size = sizeof(vka_gkey); h.n = n; h.layout = vka_pw_layout(); memcpy(out, &h, sizeof h);
     char tmp[1200]; snprintf(tmp, sizeof tmp, "%s.tmp", g_pw_path);
     int ok = pc_write_atomic(g_pw_path, tmp, out, sizeof h + len);
     if (!ok) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 2) VRED("prewarm list not written to %s", g_pw_path); pthread_mutex_lock(&g_pw_mu); g_pw_dirty = 1; pthread_mutex_unlock(&g_pw_mu); }
+    else if (total_out) *total_out = (int)n;
     free(out);
     return ok ? (int)n : -1;
 }
@@ -3280,7 +3299,7 @@ static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader 
             __atomic_store_n(&g->busy, 0, __ATOMIC_RELEASE);
             pthread_cond_broadcast(&g_busy_cv);
             pthread_mutex_unlock(&g_mu);
-            if (linked && (!V.gpl_indep || V.gpl_lto || (g_gpl_cache_on && VKA_ENV("DM_VK_GPL_OPT", 1)))) opt_queue(g, sh, lay_mono, k_canon);
+            if (linked && !prewarm && (!V.gpl_indep || V.gpl_lto || (g_gpl_cache_on && VKA_ENV("DM_VK_GPL_OPT", 1)))) opt_queue(g, sh, lay_mono, k_canon);
             *made = 1;
             return g;
         }
@@ -3298,9 +3317,10 @@ static void gfx_build(gval *g, size_t len, vka_shader *const sh[VKA_NSTAGE], con
     VkPipeline p = VK_NULL_HANDLE; int linked = 0, have_indep = 0;
     vka_layout lay_indep_saved = {0};
     pstate *P = malloc(sizeof *P);
+    int pw_gpl = prewarm && V.gpl_indep && !V.gpl_lto && VKA_ENV("DM_VK_PREWARM_GPL", 1);
     if (P) {
-        if (!prewarm && gpl_on() && !sh[7]) {
-            if (g_gpl_cache_on && g_pc_mono && g_mono_cache_loaded && V.cache_ctl && pstate_fill_ex(P, sh, lay_mono, k_canon, 1)) {
+        if ((!prewarm || pw_gpl) && gpl_on() && !sh[7]) {
+            if (!prewarm && g_gpl_cache_on && g_pc_mono && g_mono_cache_loaded && V.cache_ctl && pstate_fill_ex(P, sh, lay_mono, k_canon, 1)) {
                 P->ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
                 uint64_t tm0 = now_ns();
                 VkResult mr = vk.vkCreateGraphicsPipelines(V.dev, g_pc_mono, 1, &P->ci, NULL, &p);
@@ -3321,7 +3341,7 @@ static void gfx_build(gval *g, size_t len, vka_shader *const sh[VKA_NSTAGE], con
                 vka_layout lay_gpl = *lay_mono;
                 int have_gpl_lay = V.gpl_indep ? vka_layout_of(sh, 0, &lay_gpl) : 1;
                 if (have_gpl_lay && pstate_fill_ex(P, sh, &lay_gpl, &k_rt, 0)) {
-                    if (async || (V.gpl_indep && !V.gpl_lto)) {
+                    if (async || pw_gpl || (V.gpl_indep && !V.gpl_lto)) {
                         uint64_t t1 = now_ns();
                         p = gpl_link(P, &k_rt, 0);
                         uint64_t d2 = now_ns() - t1;
@@ -3329,9 +3349,9 @@ static void gfx_build(gval *g, size_t len, vka_shader *const sh[VKA_NSTAGE], con
                             linked = 1;
                             if (V.gpl_indep) { lay_indep_saved = lay_gpl; have_indep = 1; }
                             pthread_mutex_lock(&g_mu);
-                            g_ngfx++; if (!async) g_frame_made++; g_create_ms += d2 / 1e6; if (!async) g_create_ns += d2;
+                            g_ngfx++; if (!async && !prewarm) g_frame_made++; g_create_ms += d2 / 1e6; if (!async && !prewarm) g_create_ns += d2;
                             pthread_mutex_unlock(&g_mu);
-                        } else if (!async) {
+                        } else if (!async && !prewarm) {
                             pthread_mutex_lock(&g_mu); g_create_ns += d2; pthread_mutex_unlock(&g_mu);
                         }
                     } else {
@@ -3373,7 +3393,7 @@ static void gfx_build(gval *g, size_t len, vka_shader *const sh[VKA_NSTAGE], con
     __atomic_store_n(&g->busy, 0, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&g_busy_cv);
     pthread_mutex_unlock(&g_mu);
-    if (linked && (!V.gpl_indep || V.gpl_lto || (g_gpl_cache_on && VKA_ENV("DM_VK_GPL_OPT", 1)))) opt_queue(g, sh, lay_mono, k_canon);
+    if (linked && !prewarm && (!V.gpl_indep || V.gpl_lto || (g_gpl_cache_on && VKA_ENV("DM_VK_GPL_OPT", 1)))) opt_queue(g, sh, lay_mono, k_canon);
 }
 _Thread_local int vka_pso_wait;   // set by the pipeline calls of a draw or dispatch: the NULL they return is a pipeline still being made on the asynchronous threads (not a refusal), vka.h
 static inline VkPipeline gval_use_ex(gval *g, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay_mono, int *out_hybrid, vka_layout *out_lay) {

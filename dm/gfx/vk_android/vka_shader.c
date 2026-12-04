@@ -1348,6 +1348,37 @@ VkShaderModule vka_shader_precomp_variant(const vka_shlib *L, const dmsh_vk_entr
     if (out_base_to_destroy) *out_base_to_destroy = VK_NULL_HANDLE;
     const vka_svar_rec *rec = (const vka_svar_rec *)svar_rec;
     if (!L || !e || !rec || e->stage != rec->stage) return VK_NULL_HANDLE;
+    // Reuse vka_shader's module cache (s->tex / s->img / s->fout / s->vin) when the shader object exists so
+    // precompiled variants and replay/prewarm draws never patch the same shader twice.
+    vka_shader *s = vka_shader_by_key(e->key);
+    if (s) {
+        VkShaderModule cmod = VK_NULL_HANDLE;
+        if (rec->stage == DMSH_VK_STAGE_CS && (rec->tex_u | rec->tex_s)) {
+            cmod = vka_shader_img_module(s, rec->tex_u, rec->tex_s);
+        } else if (rec->stage != DMSH_VK_STAGE_CS && (rec->tex_u | rec->tex_s)) {
+            vka_texmod_key tk = {
+                rec->lib_variant,
+                rec->stage == DMSH_VK_STAGE_VS ? rec->vin_u : 0,
+                rec->stage == DMSH_VK_STAGE_VS ? rec->vin_s : 0,
+                rec->stage == DMSH_VK_STAGE_FS ? rec->fout_u : 0,
+                rec->stage == DMSH_VK_STAGE_FS ? rec->fout_s : 0,
+                -1,
+                rec->tex_u,
+                rec->tex_s,
+                0
+            };
+            cmod = vka_shader_tex_module(s, &tk);
+        } else if (rec->stage == DMSH_VK_STAGE_FS && (rec->fout_u | rec->fout_s)) {
+            cmod = vka_shader_fout_module(s, rec->fout_u, rec->fout_s);
+        } else if (rec->stage == DMSH_VK_STAGE_VS && (rec->vin_u | rec->vin_s)) {
+            cmod = vka_shader_vin_module(s, rec->vin_u, rec->vin_s);
+        }
+        if (cmod) {
+            if (rec->stage == DMSH_VK_STAGE_FS && (rec->flags & VKA_SVAR_F_PFB_LATE))
+                return vka_shader_pfb_pick(cmod, 1, rec->alpha_func);
+            return cmod;
+        }
+    }
     int var = rec->lib_variant;
     if (rec->stage == DMSH_VK_STAGE_CS) {
         if (g_shuffle_lds < 0) shuffle_plan();

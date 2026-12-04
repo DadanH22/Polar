@@ -314,7 +314,10 @@ static int init_once(void) {
     VLOG("attachment feedback loops: %s", V.fb_loop ? "on (VK_EXT_attachment_feedback_loop_dynamic_state)" : "off (DM_VK_FB_LOOP=0 off)");
     VLOG("load/store op none: %s", x_lsn ? x_lsn : "not on this device");
     VLOG("image format list: %s", V.has_format_list ? (V.props.apiVersion >= VK_API_VERSION_1_2 ? "core (Vulkan 1.2+)" : "VK_KHR_image_format_list") : "not on this device");
-    VLOG("conditional rendering: %s", V.cond_render ? "on (VK_EXT_conditional_rendering; DM_VK_CONDITIONAL_RENDER=0 off)" : "not on this device");
+    VLOG("conditional rendering: %s",
+         !V.cond_render ? "not on this device"
+         : VKA_ENV("DM_VK_CONDITIONAL_RENDER", 1) ? "on (VK_EXT_conditional_rendering; DM_VK_CONDITIONAL_RENDER=0 off)"
+         : "off (DM_VK_CONDITIONAL_RENDER=0)");
     fp_wrap_compiles();
     {
         uint32_t m = 0;

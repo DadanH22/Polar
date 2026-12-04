@@ -791,6 +791,7 @@ enum { ST_ZERO, ST_FILL, ST_TRACK, ST_SPARSE };
 int nvn_flushed(const void *p, uint64_t n);   // hle_nvn.c
 static int mem_any(const uint8_t *p, uint64_t n) { uint64_t i = 0, v; for (; i + 8 <= n; i += 8) { memcpy(&v, p + i, 8); if (v) return 1; } for (; i < n; i++) if (p[i]) return 1; return 0; }
 static uint64_t g_st_up[4], g_reup, g_reup_unchanged_skip;
+static uint64_t g_reup_diag_n, g_reup_small, g_reup_comp_flag, g_reup_wbf_cnt, g_reup_bytes_cnt;
 static uint64_t g_hot_promoted, g_hot_demoted, g_hot_polls_skip, g_hot_polls_up, g_wbf_wait_avoided;
 static void img_hot_drop_locked(vka_img *im) {
     if (!im) return;
@@ -1199,13 +1200,17 @@ static int img_edges_clean(vka_img *im) {
                                   (unsigned long long)im->serial, im->w, im->h, im->d.format, (unsigned long long)g_edge_skips);
     return 1;
 }
-enum { UNCHANGED_SKIP_MAX = 65536 };
+static uint64_t unchanged_skip_max_bytes(void) {
+    int kb = VKA_ENV("DM_VK_TEX_UNCHANGED_MAX_KB", 128);
+    return kb > 0 ? (uint64_t)kb << 10 : 0;
+}
 static int unchanged_skip_elig(vka_img *im) {
     if (!VKA_ENV("DM_VK_TEX_UNCHANGED_SKIP", 1)) return 0;
     if (!im || im->gpu_owned || im->is_video || im->vpool || im->par || im->nkids) return 0;
     if (im->bc_alias || im->bc_has_alias || im->m.z || im->rs || im->samples != 1) return 0;
     if (im->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_SPARSE)) return 0;
-    if (!im->mem || !im->L.size || im->L.size > UNCHANGED_SKIP_MAX || img_pool_dead(im)) return 0;
+    uint64_t max_b = unchanged_skip_max_bytes();
+    if (!im->mem || !im->L.size || !max_b || im->L.size > max_b || img_pool_dead(im)) return 0;
     if (dm_guest_unmapped((uintptr_t)im->mem, im->L.size)) return 0;
     return 1;
 }
@@ -2834,7 +2839,7 @@ static blwb_req *g_blq; static int g_nblq, g_blqcap;
 static blwb_slot g_bl[BLWB_SLOTS]; static vka_span g_blbuf; static int g_blbuf_init;
 static pthread_mutex_t g_blmu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_bl_busy;
-static uint64_t g_bl_done_cnt, g_bl_drop_cnt;
+static uint64_t g_bl_done_cnt, g_bl_drop_cnt, g_bl_coalesced;
 
 static void copy_mirror_land(const tex_t *t, int was_clean) {   // caller holds nvn_pool_use(1) and does NOT hold g_tmu
     pthread_mutex_lock(&g_tmu);
@@ -2989,26 +2994,40 @@ void vka_tex_writeback(VkCommandBuffer cb, uint64_t fence) {
         for (int i = 0; i < g_nblq; i++) {
             blwb_req *q = &g_blq[i]; vka_img *im = q->im;
             if (g_blbuf_init == 1 && !img_pool_dead(im)) {
-                int slot = -1;
+                int slot = -1, coalesced = 0;
                 pthread_mutex_lock(&g_blmu);
-                for (int k = 0; k < BLWB_SLOTS; k++) if (!g_bl[k].busy) { slot = k; g_bl[k].busy = 1; break; }
-                if (slot >= 0) {
-                    tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem; t.pool = (void *)im->pool;
-                    g_bl[slot] = (blwb_slot){
-                        .t = t, .pgen = im->pgen, .fence = fence,
-                        .r = {0, 0, 0, (int)q->lw, (int)q->lh, (int)q->nl},
-                        .lv_tex = q->lv, .l0 = q->l0, .wb = q->lw * q->bpb, .hb = q->lh, .nz = q->nl,
-                        .is_copy = 0, .has_dyn = 0, .busy = 1,
-                    };
-                    atomic_fetch_add_explicit(&g_bl_busy, 1, memory_order_release);
+                int same_inflight = 0, busy_now = atomic_load_explicit(&g_bl_busy, memory_order_relaxed);
+                for (int k = 0; k < BLWB_SLOTS; k++) {
+                    if (g_bl[k].busy == 1 && !g_bl[k].is_copy && !g_bl[k].has_dyn &&
+                        g_bl[k].t.serial == im->serial && g_bl[k].lv_tex == q->lv && g_bl[k].l0 == q->l0 && g_bl[k].nz == q->nl) {
+                        same_inflight++;
+                    }
+                }
+                if (same_inflight >= 4 && busy_now >= BLWB_SLOTS - 4) {
+                    coalesced = 1;
+                    g_bl_coalesced++;
+                } else {
+                    for (int k = 0; k < BLWB_SLOTS; k++) if (!g_bl[k].busy) { slot = k; g_bl[k].busy = 1; break; }
+                    if (slot >= 0) {
+                        tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem; t.pool = (void *)im->pool;
+                        g_bl[slot] = (blwb_slot){
+                            .t = t, .pgen = im->pgen, .fence = fence,
+                            .r = {0, 0, 0, (int)q->lw, (int)q->lh, (int)q->nl},
+                            .lv_tex = q->lv, .l0 = q->l0, .wb = q->lw * q->bpb, .hb = q->lh, .nz = q->nl,
+                            .is_copy = 0, .has_dyn = 0, .busy = 1,
+                        };
+                        atomic_fetch_add_explicit(&g_bl_busy, 1, memory_order_release);
+                    }
                 }
                 pthread_mutex_unlock(&g_blmu);
-                if (slot >= 0) {
+                if (coalesced) {
+                } else if (slot >= 0) {
                     if (!any) { vka_barrier(cb); any = 1; }
                     VkBufferImageCopy c = {g_blbuf.off + (VkDeviceSize)slot * BLWB_SLOT, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, q->lv, q->l0, q->nl}, {0, 0, 0}, {q->lw, q->lh, 1}};
                     vk.vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, g_blbuf.buf, 1, &c);
                 } else if (++g_bl_drop_cnt <= 4) {
-                    VLOG("block-linear target writeback ring full (%d slots busy): skipped serial %llu lv %u", BLWB_SLOTS, (unsigned long long)im->serial, q->lv);
+                    VLOG("block-linear target writeback ring full (%d slots busy, %llu coalesced): skipped serial %llu lv %u",
+                         BLWB_SLOTS, (unsigned long long)g_bl_coalesced, (unsigned long long)im->serial, q->lv);
                 }
             }
             unref_locked(im);
@@ -4448,7 +4467,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
                 uint32_t wbx = (w->w + im->f.bw - 1) / im->f.bw; w_by = (w->h + im->f.bh - 1) / im->f.bh;
                 w_row = (size_t)wbx * im->f.bpb;
                 x0 = (uint32_t)w->x / im->f.bw; y0 = (uint32_t)w->y / im->f.bh;
-                if (!full_sz || full_sz > UNCHANGED_SKIP_MAX || (size_t)y0 + w_by > fby || (size_t)x0 + wbx > fbx || w_row * w_by != w->size) lin_elig = 0;
+                if (!full_sz || full_sz > unchanged_skip_max_bytes() || (size_t)y0 + w_by > fby || (size_t)x0 + wbx > fbx || w_row * w_by != w->size) lin_elig = 0;
             }
             if (lin_elig && im->last_lin && im->last_lin_sz == full_sz) {
                 int same = 1;
@@ -4738,6 +4757,11 @@ void vka_tex_prepare(VkCommandBuffer cb) {
                     im->hot.hash = mem_hash(im->mem + im->hot.lo, hspan);
                 }
             }
+            g_reup_diag_n++;
+            g_reup_bytes_cnt += size;
+            if (size <= unchanged_skip_max_bytes()) g_reup_small++;
+            if (im->d.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_SPARSE)) g_reup_comp_flag++;
+            if (wbf) g_reup_wbf_cnt++;
             tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
             if (wbf) { uint64_t k = ++g_wbf_up; if (k <= 4 || !(k & (k - 1))) VLOG("texture serial %llu %ux%u format %#x: the CPU wrote it after its copy-back, its written part uploaded (%llu so far; %llu scans waited for a copy-back; DM_VK_WB_FOLLOW=0 turns this off)",
                                                                          (unsigned long long)im->serial, im->w, im->h, im->d.format, (unsigned long long)k, (unsigned long long)g_wbf_waits); }
@@ -4750,18 +4774,29 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     }
     {
         static uint64_t uc_fr, uc_prev, hp_prev, hd_prev, hps_prev, hpu_prev, wb_prev;
+        static uint64_t rn_prev, rs_prev, rc_prev, rw_prev, rb_prev;
         uint64_t fr = vka_frame();
         if (!uc_fr) uc_fr = fr ? fr : 1;
         else if (fr >= uc_fr + 300) {
+            double df = (double)(fr - uc_fr);
             uint64_t d = g_reup_unchanged_skip - uc_prev;
             if (d) VLOG("micro texture re-uploads (f%llu): unchanged re-uploads skipped %llu (%.1f/frame, total %llu; DM_VK_TEX_UNCHANGED_SKIP=0 to disable)",
-                        (unsigned long long)fr, (unsigned long long)d, (double)d / (double)(fr - uc_fr), (unsigned long long)g_reup_unchanged_skip);
+                        (unsigned long long)fr, (unsigned long long)d, (double)d / df, (unsigned long long)g_reup_unchanged_skip);
+            uint64_t drn = g_reup_diag_n - rn_prev;
+            if (drn >= (uint64_t)(10.0 * df)) {
+                VLOG("texture re-uploads (f%llu): %.1f/frame (%.2f MB/frame; <=%lluKiB %.1f, comp_flag %.1f, wb_follow %.1f, unchanged_skip %.1f)",
+                     (unsigned long long)fr, drn / df, (double)(g_reup_bytes_cnt - rb_prev) / (1048576.0 * df),
+                     (unsigned long long)(unchanged_skip_max_bytes() >> 10),
+                     (g_reup_small - rs_prev) / df, (g_reup_comp_flag - rc_prev) / df,
+                     (g_reup_wbf_cnt - rw_prev) / df, d / df);
+            }
             uint64_t dhp = g_hot_promoted - hp_prev, dhd = g_hot_demoted - hd_prev, dhps = g_hot_polls_skip - hps_prev, dhpu = g_hot_polls_up - hpu_prev, dwb = g_wbf_wait_avoided - wb_prev;
             if (dhp || dhd || dhps || dhpu || dwb || g_hot_n)
                 VLOG("hot texture tracking (f%llu): active %d (%llu KiB), promoted %llu, demoted %llu, polls skipped %llu, polls uploaded %llu, clean wb waits avoided %llu",
                      (unsigned long long)fr, g_hot_n, (unsigned long long)(g_hot_poll_bytes >> 10), (unsigned long long)dhp, (unsigned long long)dhd,
                      (unsigned long long)dhps, (unsigned long long)dhpu, (unsigned long long)dwb);
             uc_fr = fr; uc_prev = g_reup_unchanged_skip;
+            rn_prev = g_reup_diag_n; rs_prev = g_reup_small; rc_prev = g_reup_comp_flag; rw_prev = g_reup_wbf_cnt; rb_prev = g_reup_bytes_cnt;
             hp_prev = g_hot_promoted; hd_prev = g_hot_demoted; hps_prev = g_hot_polls_skip; hpu_prev = g_hot_polls_up; wb_prev = g_wbf_wait_avoided;
         }
     }

@@ -383,7 +383,9 @@ static struct {
     int want, in_cb;
     uint64_t want_q;
     uint32_t want_flags;
-    uint64_t copied_hi;
+    uint64_t buf_lo;     // oldest query index with valid copied data in CR.buf
+    uint64_t sub_q0;     // g_oq_head at the start of the current submission (never copy queries < sub_q0)
+    uint64_t copied_hi;  // next query index to copy from OQ.pool into CR.buf
 } CR;
 static uint64_t g_cr_gpu, g_cr_cpu_skip, g_cr_cpu_draw, g_cr_fallback;
 static int cr_enabled(void) { return VKA_ENV("DM_VK_CONDITIONAL_RENDER", 1) != 0; }
@@ -416,7 +418,8 @@ static int cr_init(void) {
         if (CR.mem) { vk.vkFreeMemory(V.dev, CR.mem, NULL); CR.mem = VK_NULL_HANDLE; }
         return 0;
     }
-    CR.copied_hi = g_oq_head > OQ_N ? g_oq_head - OQ_N : 0;
+    CR.buf_lo = g_oq_head;
+    CR.copied_hi = g_oq_head;
     CR.ok = 1;
     VLOG("conditional rendering buffer: %u KiB allocated (%s)", (unsigned)(OQ_N * 4 / 1024),
          cr_enabled() ? "DM_VK_CONDITIONAL_RENDER=1" : "DM_VK_CONDITIONAL_RENDER=0");
@@ -429,6 +432,10 @@ static void cr_copy_cmd(const void *a) {
 }
 static void cr_copy_range(uint64_t q0, uint64_t q1) {
     if (!CR.ok || !g_cb || q1 <= q0) return;
+    // Never copy queries from an earlier submission: host oq_batch_step() may have already reset them via
+    // vkResetQueryPool, and VK_QUERY_RESULT_WAIT_BIT on a reset query hangs the GPU command processor.
+    if (q0 < CR.sub_q0) q0 = CR.sub_q0;
+    if (q1 <= q0) return;
     if (q1 - q0 > OQ_N) q0 = q1 - OQ_N;
     for (uint64_t q = q0; q < q1;) {
         uint32_t s = (uint32_t)(q % OQ_N), k = (uint32_t)(q1 - q < OQ_N - s ? q1 - q : OQ_N - s);
@@ -443,6 +450,20 @@ static void cr_copy_range(uint64_t q0, uint64_t q1) {
 }
 void vka_cr_after_pass(void) {
     if (!CR.ok || !CR.seen || !CR.need_copy || !g_cb || g_oq != 1 || g_oq_open) return;
+    if (g_oq_head > CR.copied_hi) cr_copy_range(CR.copied_hi, g_oq_head);
+    CR.copied_hi = g_oq_head;
+    CR.need_copy = 0;
+}
+// Copy any remaining occlusion queries recorded in the current submission/part into CR.buf before
+// submission ends, so later submissions read CR.buf directly without racing host vkResetQueryPool.
+static void cr_sub_commit(void) {
+    if (!CR.ok || !g_cb || g_oq != 1 || g_oq_open) return;
+    if (!cr_enabled()) {
+        CR.buf_lo = g_oq_head;
+        CR.copied_hi = g_oq_head;
+        CR.need_copy = 0;
+        return;
+    }
     if (g_oq_head > CR.copied_hi) cr_copy_range(CR.copied_hi, g_oq_head);
     CR.copied_hi = g_oq_head;
     CR.need_copy = 0;
@@ -478,7 +499,7 @@ static void cr_emit_end(void) {
 }
 void vka_cr_pass_begin(void) {
     if (!CR.ok || !CR.want || CR.in_cb || !g_cb) return;
-    if (CR.want_q + OQ_N <= g_oq_head || CR.want_q >= CR.copied_hi) { CR.want = 0; return; }
+    if (CR.want_q < CR.buf_lo || CR.want_q + OQ_N <= g_oq_head || CR.want_q >= CR.copied_hi) { CR.want = 0; return; }
     cr_emit_begin();
 }
 void vka_cr_pass_end(void) { if (CR.in_cb) cr_emit_end(); }
@@ -886,6 +907,8 @@ void vka_rp_sub_begin(void) {
     g_chunk_pass = VKA_ENV("DM_VK_CHUNK_PASS", 600);   // live: from the next submission (600 reduces Adreno TBDR mid-pass GMEM store+load roundtrips)
     if (g_oq == 1) OQ.precise = OQ.has_precise && VKA_ENV("DM_VK_OCCLUSION_PRECISE", V.driver_id == VK_DRIVER_ID_MESA_TURNIP ? 0 : 1);   // live: from the next submission (0 on Turnip by default)
     CR.in_cb = 0; CR.want = 0; CR.need_copy = 0;   // fresh submission command buffer
+    CR.sub_q0 = g_oq_head;
+    if (CR.copied_hi < CR.sub_q0) { CR.buf_lo = CR.sub_q0; CR.copied_hi = CR.sub_q0; }
     g_partlog = VKA_ENV("DM_VK_PARTLOG", 0);
     g_nx = 0; g_chunk_d0 = g_stat_draws;
     g_t_begin += now_ns() - tb0;
@@ -947,6 +970,7 @@ static void chunk(void) {
     if (VKA_ENV("DM_VK_PARTLOG", 0)) { char zb[400]; vka_rp_zstats(zb, sizeof zb);
         VLOG("part %u of the submission of frame %llu ended at %.3f s: %llu draws%s", part, (unsigned long long)g_frame, now_ns() / 1e9, (unsigned long long)(g_stat_draws - g_chunk_d0), zb); }
     vka_cr_pass_end();
+    cr_sub_commit();
     vka_gbar_settle(g_cb);   // a game barrier left pending (vka_gbar.c), in this part: it covers the parts after it
     vka_up_flush(); vka_up_throttle();   // the upload batch goes first: the part may use what it made (vka_dev.c "Upload batches")
     if (!g_sub_tail && g_stat_draws > g_sub_draws0) { int vka_floor_tail_add(void); g_sub_tail = vka_floor_tail_add(); vka_floor_commit(g_sub_tail); }
@@ -1036,6 +1060,7 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     ops = carry_take(fence, signal, ops, &n);
     if (!g_cb) { if (signal) vka_fence_cpu(signal, ops, n, post_run); else free(ops); return fence; }
     vka_rp_end();
+    cr_sub_commit();
     if (VKA_ENV("DM_VK_PARTLOG", 0) && g_nx) { char zb[400]; vka_rp_zstats(zb, sizeof zb); VLOG("last part of the submission of frame %llu: %llu draws%s", (unsigned long long)g_frame, (unsigned long long)(g_stat_draws - g_chunk_d0), zb); }
     vka_disp_settle(g_cb);   // the submission's last dispatches before the steps below and the next submission's (vka_draw.c "Dispatch order")
     vka_rw_point(g_cb, 'e', 0, 0, 0); vka_rw_commit(fence);   // DM_VK_RANGE_WATCH: the bytes at the submission's end, logged once it is done
@@ -2235,7 +2260,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
                     break;
                 }
                 // GPU-side conditional rendering for in-flight single-query occlusion deltas
-                if (gpu_on && g_cb && cr_init() && q != UINT64_MAX && q + OQ_N > g_oq_head) {
+                if (gpu_on && g_cb && cr_init() && q != UINT64_MAX && q >= CR.buf_lo && q + OQ_N > g_oq_head) {
                     S.rc_skip = 0;
                     CR.want = 1;
                     CR.want_q = q;
@@ -2255,7 +2280,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) oq_reset(); break; }
         case OP_CLEAR_BUF: mdx_write(); vka_draw_ub_bump(); if (g_cb) { const p_clear_buf *cb = a; vka_rw_pre(g_cb); buf_fill(cb->addr, cb->size, cb->value); vka_barrier(g_cb); vka_rw_point(g_cb, 'f', 0, cb->value, cb->addr); } break;
         case OP_COPY_B2B: mdx_write(); vka_draw_ub_bump(); if (g_cb) { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); vka_rw_pre(g_cb); buf_copy(s_, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'c', 0, s_, d); } break;
-        case OP_UPDATE_UB: mdx_write(); g_n_ub++; if (g_cb) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); if (!vka_rp_ub_defer(d, n, (const uint8_t *)a + 16)) { vka_draw_ub_bump(); vka_rp_end(); vka_rw_pre(g_cb); buf_update((const uint8_t *)a + 16, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'u', 0, n, d); } } break;
+        case OP_UPDATE_UB: mdx_write(); g_n_ub++; if (g_cb) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); if (!vka_rp_ub_defer(d, n, (const uint8_t *)a + 16)) { vka_draw_ub_bump(); if (vka_rp_is_open()) vka_rp_end(); vka_rw_pre(g_cb); buf_update((const uint8_t *)a + 16, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'u', 0, n, d); } } break;
         case OP_SET_RT: S.rt = *(const p_set_rt *)a; S.has_rt = 1; break;
         case OP_SCISSOR: S.sc = *(const p_scissor *)a; S.has_sc = 1; break;
         case OP_COPY_STRIDE: { const p_copy_stride *cs = a; if (cs->image) S.copy_img_stride = cs->stride; else S.copy_stride = cs->stride; break; }
@@ -2277,7 +2302,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
                           vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, NULL, draw_idx_rec(a, h.size, &t)); oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
         case OP_DISPATCH: mdx_write(); vka_rp_discard_clear_all(); if (!S.rc_skip && g_cb) {
             if (CR.ok && CR.want && CR.want_q >= CR.copied_hi) { CR.need_copy = 1; vka_cr_after_pass(); }
-            int cr_d = CR.ok && CR.want && !CR.in_cb && CR.want_q < CR.copied_hi && CR.want_q + OQ_N > g_oq_head;
+            int cr_d = CR.ok && CR.want && !CR.in_cb && CR.want_q >= CR.buf_lo && CR.want_q < CR.copied_hi && CR.want_q + OQ_N > g_oq_head;
             if (cr_d) cr_emit_begin();
             vka_dispatch(&S.d, a);
             if (cr_d) cr_emit_end();
