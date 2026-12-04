@@ -903,7 +903,6 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                     "DM_CTL=" + new File(files, "ctl.txt"), "NX_EXIT_RECORD=" + ExitWatch.record(this)));   // live control lines (android/TESTING.md "Live control", android/tools/nxctl.sh); DM_CTL= in env.txt turns it off
             // The shader layer lives in the pack (shaders/layer, kept between runs: LayerDir); a pack folder that cannot take it leaves the host's own place, DM_TEMP/shader_layer
             layerRoot = LayerDir.resolve(packDir, temp);
-            runLayer = ShaderLibs.layerCovers(id, Prefs.layerEnv(this, id));   // the switch as the host gets it (DM_VK_LAYER=0 while Shaders while playing is off or in the player's lines; a Switch 2 title only)
             if (LayerDir.inPack(layerRoot, temp)) env.add("DM_VK_LAYER_DIR=" + layerRoot);
             LayerPending.selfPackage = getPackageName();   // a build marker of this app whose process is gone (force-stop) is no build: removed, so the first run starts at once and the tidy below sees a stopped build
             if (LayerPending.clearStale(layerRoot, System.currentTimeMillis())) unknownNotes.add("[nxlaunch] shader layer: the marker of a stopped build is removed");
@@ -912,6 +911,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             // Requests the library the host plays already has (one built on a computer moved into the pack, or Prepare finished since) are not built for nothing
             File hostLib = ShaderLibs.hostLibrary(packDir, id, BuildConfig.NX_DMSH_VK_CHAIN, BuildConfig.NX_DMSH_VK_ABI, BuildConfig.NX_DMSH_VK_ABI_COMPAT);
             runLibrary = hostLib != null;
+            runLayer = ShaderLibs.layerDuringPlay(id, Prefs.layerEnv(this, id), runLibrary);
             runKept = hostLib != null && ShaderLibs.kept(hostLib) ? hostLib : null;
             seedDump = runLayer && !runLibrary ? game.getPath() : null; seedVersion = pack.version;
             int dropped = runLayer ? LayerGuard.dropCovered(layerRoot, hostLib, id) : 0;   // (layer off: no watcher and no build, the old requests are left as they are and no line claims them dropped)
@@ -1046,10 +1046,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     static double envNum(String v) { try { return Double.parseDouble(v.trim()); } catch (NumberFormatException e) { return 0; } }
 
     /**
-     * The in-game panel's Shaders section (SidePanel › General), only for a game the layer covers (a Switch 2 title): the switch's value and the status line, which is the label's own state
+     * The in-game panel's Shaders section (SidePanel › General): the switch's value and the status line, which is the label's own state
      * (LayerWatch) in words (LayerStatus.panelLine). The switch is Prefs.layerBuild, which the host reads at its start only
      */
-    boolean layerShown() { return ShaderLibs.layerCovers(titleId(), null); }
+    boolean layerShown() { return ShaderLibs.layerDuringPlay(titleId(), null, runLibrary); }
     String layerLine() {
         if (layer == null || !runLayer) return LayerStatus.panelLine(false, runLibrary, 0, 0, null, false);
         return LayerStatus.panelLine(true, runLibrary, layer.built(), layer.pending(), layer.pausedReason(), layer.gaveUp());

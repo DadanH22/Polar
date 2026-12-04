@@ -83,6 +83,34 @@ class Layer(unittest.TestCase):
         (root / 'built.tsv').write_text(f'{a}\tok\tz\n{b}\tok\tw\n')
         self.assertEqual(L.read_built(root, 'z'), {a: ('ok', 'z')}); self.assertEqual(L.read_built(root, 'x'), {a: ('ok', 'x'), b: ('ok', 'x')})
 
+    def test_maxwell_graphics_requests_keep_their_keys_and_pair(self):
+        game = L.G.load('01001C700873E000')
+        L.S.KEY_SKIP = (0, 0)
+        keys = []
+        for sph in (0x461, 0x1461):
+            code = bytearray(0x80)
+            code[:4] = L.S.GFX_MAGIC
+            struct.pack_into('<I', code, 0x30, sph)
+            ctl = bytearray(0x850)
+            ctl[:4] = L.S.CTL_MAGIC
+            struct.pack_into('<I', ctl, 0x20, len(ctl))
+            struct.pack_into('<I', ctl, 0x704, len(code))
+            key = L.S.skey(ctl, code)
+            (self.req / f'{key}.ctl').write_bytes(ctl)
+            (self.req / f'{key}.code').write_bytes(code)
+            keys.append(key)
+        pair = '\t'.join(keys)
+        (self.req / 'pairs.tsv').write_text(pair + '\n')
+        reqs, bad, pairs = L.read_requests(self.req, game)
+        self.assertFalse(bad)
+        self.assertEqual(pairs, [tuple(keys)])
+        self.assertEqual([reqs[key][2] for key in keys], ['vs', 'ps'])
+        pkg, profiles = L.make_inputs(game, reqs, pairs, self.d / 'work')
+        for stage in ('vs', 'ps'):
+            record = (pkg / f'{stage}_req.bin').read_bytes()
+            self.assertEqual(struct.unpack_from('<II', record, 0x28), (0x850, 0x80))
+        self.assertIn(pair, (profiles / game.id / 'shader_pairs.tsv').read_text().splitlines())
+
     def test_order_and_bad_pairs(self):
         a = self.put(5, 1); b = self.put(5, 2); c = self.put(5, 3)
         now = 1_000_000

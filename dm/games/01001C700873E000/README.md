@@ -2,7 +2,7 @@
 
 Base version 2.5.1 (`v0`, NCM v720896), BANDAI NAMCO Entertainment, Nintendo SDK 6.4.2, NVN and CRIWARE. The host loads `main`, `subsdk0` (NintendoSDK_movie) and `sdk`. Engine not separately verified.
 
-Profile made from a survey of the user's own `.nup`, read in place (no unpacking/extraction); **bring-up is still open** — no Mac, iPhone or Android run has been made.
+Profile made from a survey of a `.nup` read in place (no unpacking/extraction). Android reaches gameplay on Mali-G77 with PanVK. Missing scene geometry is still open.
 
 ## Identity
 
@@ -21,8 +21,8 @@ Profile made from a survey of the user's own `.nup`, read in place (no unpacking
 
 - RomFS: 43 files, 15.17 GB; `romfs_marker resource/common/boot_config.ini`.
 - `resource/target/nx/pack/mount/retail/archive*.pk` / `.pkh` / `.pfs` (CRI packs, `archive_patch10` overlay), CRI USM `.usm` videos under `resource/target/nx/video`, `config.ini` / `boot_config.ini`.
-- NVN shaders are embedded in `main` as BNSH: `dm/gfx/tools/shader_split.py` read the `.nup` in place (no extraction) and found **4,735 shaders** (194 vertex, 4,537 pixel, 4 compute; 164 variation pairs; 4 compute answers in `shader_facts.tsv`), `shader_map.tsv` packages `vs_main.bin` / `ps_main.bin` / `cs_main.bin`, no PC shader pairing. `shader_groups` left empty (all sources are `main`).
-- `pso_pairs.tsv` empty; `pso_manifest.tsv`, Android shader library and PSO prewarm not built yet.
+- The shader map has 5,547 keys from BNSH in `main` and KPKy entries in the RomFS `.pk` archives. The archived Android library with input stamp `6da7603dcfea` has 3,965 entries. Its index includes no `vs_other.bin` or `ps_other.bin` keys.
+- The game log reports missing vertex shaders from `archive00.pk` around the point where character and scene geometry fails to appear. Examples include `633104cc8253e01b` and `e271caa96c9855b7`. The host queued runtime shader requests. [Shader layers during play](../../../android/SHADERS.md#shaders-the-library-lacks) can now build those requests with a prepared Switch 1 library. Rendering with the resulting layer still needs a phone run.
 
 ## Found on this game
 

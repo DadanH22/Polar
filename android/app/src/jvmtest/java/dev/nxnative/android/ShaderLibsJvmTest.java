@@ -64,6 +64,9 @@ public final class ShaderLibsJvmTest {
             case "layer":
                 System.out.println("layer " + ShaderLibs.layerCovers(a[1], a.length > 2 ? a[2] : null));
                 break;
+            case "layerplay":
+                System.out.println("layerplay " + ShaderLibs.layerDuringPlay(a[1], a.length > 3 ? a[3] : null, Boolean.parseBoolean(a[2])));
+                break;
             case "legacy": {
                 File f = ShaderLibs.legacy(new File(a[1]), a[2], a[3]);
                 System.out.println("legacy " + (f == null ? "none" : f.getParentFile().getName()));

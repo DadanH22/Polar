@@ -112,12 +112,16 @@ final class ShaderLibs {
     }
 
     /**
-     * Whether the shader layer (LayerService, android/SHADERS.md "Shaders the library lacks") builds what an older library lacks while the game runs: the host copies only
-     * NVN2 control sections (the Switch 2 titles, whose title IDs start 0400), a Maxwell game gets no layer; and the player's own lines for the game can turn it off
-     * (DM_VK_LAYER=0)
+     * Whether this title can rely on the layer for Play eligibility and shader updates.
+     * Switch 1 titles still require a prepared library.
      */
     static boolean layerCovers(String titleId, String gameEnv) {
-        if (titleId == null || !titleId.startsWith("0400")) return false;
+        return layerDuringPlay(titleId, gameEnv, false);
+    }
+
+    /** The host captures both NVN2 and Maxwell control sections. Fill gaps in an existing Switch 1 library during play. */
+    static boolean layerDuringPlay(String titleId, String gameEnv, boolean hasLibrary) {
+        if (titleId == null || !(titleId.startsWith("0400") || (hasLibrary && titleId.startsWith("0100")))) return false;
         return gameEnv == null || !java.util.regex.Pattern.compile("(^|[\\s;,])DM_VK_LAYER\\s*=\\s*0\\s*($|[\\s;,])").matcher(gameEnv).find();
     }
 
