@@ -133,6 +133,13 @@ int main(void) {
       CHECK(cov == want, "placed %llu MiB, the granules touched %llu MiB", (unsigned long long)(cov / MIB), (unsigned long long)(want / MIB));
       printf("t_android_place: model: %d asks, %d across parts, all joined; %d segments, %llu MiB placed\n", nask, nstraddle, g_n, (unsigned long long)(cov / MIB)); }
 
+    // Greedy neighborhood expansion cap (DM_VK_PLACE_JOIN_EXPAND_MB / DM_VK_PLACE_JOIN_MAX_MB)
+    CHECK(vkp_join_expand_limit(64 * MIB, 128 * MIB, 128 * MIB, 256 * MIB) == 128 * MIB, "expand limit 128 MiB when req is 64 MiB");
+    CHECK(vkp_join_expand_limit(128 * MIB, 128 * MIB, 128 * MIB, 256 * MIB) == 0, "no greedy expansion once req >= DM_VK_PLACE_JOIN_MAX_MB (128 MiB)");
+    CHECK(vkp_join_expand_limit(160 * MIB, 256 * MIB, 128 * MIB, 256 * MIB) == 0, "DM_VK_PLACE_JOIN_MAX_MB caps expansion even if expand_cap=256 MiB");
+    CHECK(vkp_join_expand_limit(32 * MIB, 64 * MIB, 128 * MIB, 256 * MIB) == 64 * MIB, "smaller expand_cap wins over max_cap");
+    CHECK(vkp_join_expand_limit(32 * MIB, 256 * MIB, 128 * MIB, 96 * MIB) == 96 * MIB, "hard_cap caps expansion when smaller than max_cap");
+
     if (fails) { printf("t_android_place: %d FAILED\n", fails); return 1; }
     printf("t_android_place: ok\n");
     return 0;

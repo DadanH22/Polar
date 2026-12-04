@@ -1286,6 +1286,7 @@ static join_req *g_join;   // the asks across parts, by pool (under g_pmu)
 static int g_njoin, g_joincap; static _Atomic int g_join_n;   // (g_join_n: the count, read without the lock by vka_mem_join_due)
 static uint64_t join_cap(void) { static int64_t v = -1; if (v < 0) { v = (int64_t)VKA_ENV("DM_VK_PLACE_JOIN_MB", 256) << 20; if (v < 0) v = 0; if (!v) VLOG("DM_VK_PLACE_JOIN_MB=0: parts of a pool that a range given to the GPU lies across are not joined"); } return (uint64_t)v; }
 static uint64_t join_expand_cap(void) { static int64_t v = -1; if (v < 0) { v = (int64_t)VKA_ENV("DM_VK_PLACE_JOIN_EXPAND_MB", 128) << 20; if (v < 0) v = 0; } return (uint64_t)v; }
+static uint64_t join_max_cap(void) { static int64_t v = -1; if (v < 0) { v = (int64_t)VKA_ENV("DM_VK_PLACE_JOIN_MAX_MB", 128) << 20; if (v < 0) v = 0; } return (uint64_t)v; }
 static uint64_t g_join_idle_avoided, g_join_expanded_parts;
 static int join_queue(uint64_t id, uintptr_t a, uintptr_t e, const char *why) {   // caller holds g_pmu; 0 = not queued
     if (!join_cap()) return 0;
@@ -1665,9 +1666,9 @@ void vka_mem_join_due(void) {
             // and are now kept for map pressure (DM_VK_COALESCE_PCT): without this, Kirby and the Forgotten Land's textures in a shader-code pool that lie across a
             // part shared with another pool were skipped (missing textures, `which are not joined (a part is shared with another pool)`, 2026-11-13)
             if (!alias && fits) {
-                uint64_t ecap = join_expand_cap();
-                if (ecap > join_cap()) ecap = join_cap();
-                if (V.max_alloc && ecap > V.max_alloc) ecap = V.max_alloc;
+                uint64_t hard = join_cap();
+                if (V.max_alloc && hard > V.max_alloc) hard = V.max_alloc;
+                uint64_t ecap = vkp_join_expand_limit(jhi - jlo, join_expand_cap(), join_max_cap(), hard);
                 if (!shared && ecap > jhi - jlo) {
                     int ek0 = k0, ek1 = k1;
                     while (ek0 > 0 && g_sg[ek0 - 1].hi == g_sg[ek0].lo &&

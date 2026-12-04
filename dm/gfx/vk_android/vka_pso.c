@@ -1492,7 +1492,7 @@ static VkPipeline lib_make(int kind, const void *key, size_t klen, VkGraphicsPip
     int shard_slot = -1;
     uint64_t shard_key = (kind == L_FS) ? fs : (vs ? vs : fs);
     VkPipeline p = VK_NULL_HANDLE; VkResult r = VK_ERROR_UNKNOWN;
-    int from_shard_local = 0, has_cache = 0, settled = 0;
+    int from_shard_local = 0, has_cache = 0, settled = 0, used_g_pc = 0;
     // A retyped L_PRE / L_FS stage probes g_pc_retype, then the shader's Boot #1 mini-shard,
     // both cache-only. Non-retyped stages keep the single-cache path below.
     if (use_cache && pc_override && pc_override == g_pc_retype && V.cache_ctl &&
@@ -1527,6 +1527,7 @@ static VkPipeline lib_make(int kind, const void *key, size_t klen, VkGraphicsPip
                                : (g_gpl_cache_on && (kind == L_PRE || kind == L_FS || kind == L_PREFS)) ? shard_pc_acquire(shard_key, &shard_slot)
                                : g_pc;
         has_cache = pc_use != VK_NULL_HANDLE;
+        used_g_pc = (pc_use == g_pc && g_pc != VK_NULL_HANDLE);
         r = vk.vkCreateGraphicsPipelines(V.dev, pc_use, 1, ci, NULL, &p);
     } else if (!settled) {
         // DM_VK_PSO_ASYNC cache-only try: both caches missed, report a miss without compiling.
@@ -1558,7 +1559,7 @@ static VkPipeline lib_make(int kind, const void *key, size_t klen, VkGraphicsPip
             atomic_store_explicit(&g_retype_dirty, 1, memory_order_relaxed);
     }
     pthread_mutex_lock(&g_mu);
-    if (r) p = VK_NULL_HANDLE; else g_nlib[kind]++;
+    if (r) p = VK_NULL_HANDLE; else { g_nlib[kind]++; if (used_g_pc) __atomic_fetch_add(&g_made, 1, __ATOMIC_RELAXED); }
     g_lib_ms += ms_;
     void **slot = km_slot(&g_lib[kind], key, h);   // (gone if an adaptation emptied the map while it was made: then not kept, as it was made without the adaptation)
     if (slot) *slot = p ? (void *)p : LIB_REFUSED;
@@ -1568,6 +1569,7 @@ static VkPipeline lib_make(int kind, const void *key, size_t klen, VkGraphicsPip
     else {
         if (ms_ > 50) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 100) VLOG("graphics pipeline library (%s) took %.0f ms", g_lib_name[kind], ms_); }
         if (!cache_only && ms_ > 500) vka_pso_save(2);
+        else if (!cache_only && used_g_pc) vka_pso_save(0);
     }
     return p;
 }

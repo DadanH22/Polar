@@ -42,4 +42,12 @@ static inline int vkp_join(const void *segs, size_t stride, int n, uint64_t a, u
 #undef VKP_LO
 #undef VKP_HI
 }
+// Effective byte limit for greedy neighborhood expansion around a required join of req_bytes.
+// Returns 0 when req_bytes is already at or above the effective limit (disabling extra greedy expansion while still allowing required minimal joins).
+static inline uint64_t vkp_join_expand_limit(uint64_t req_bytes, uint64_t expand_cap, uint64_t max_cap, uint64_t hard_cap) {
+    uint64_t lim = expand_cap;
+    if (max_cap && (!lim || lim > max_cap)) lim = max_cap;
+    if (hard_cap && (!lim || lim > hard_cap)) lim = hard_cap;
+    return (!lim || req_bytes >= lim) ? 0 : lim;
+}
 #endif
