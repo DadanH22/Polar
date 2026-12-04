@@ -58,16 +58,16 @@ void nxhost_set_window(ANativeWindow *w) {
 }
 
 // ---------- Swapchain ----------
-enum { NFRAME = 3, MAXIMG = 8, PQ = 8, PRING = 512 };
+enum { NFRAME = 3, PQ = 8, PRING = 512 };
 static ANativeWindow *g_win; static VkSurfaceKHR g_surf; static VkSwapchainKHR g_swap; static VkFormat g_swap_fmt; static VkExtent2D g_ext;
-static VkImage g_simg[MAXIMG]; static VkSemaphore g_sdone[MAXIMG]; static uint32_t g_nimg;
+static VkImage *g_simg; static VkSemaphore *g_sdone; static uint32_t g_nimg;
 static struct { VkCommandBuffer cb; VkFence fence; VkSemaphore acq; vka_img *held; int used; } g_fr[NFRAME];
 static VkCommandPool g_ppool; static unsigned g_fi;
 static uint64_t g_refresh_ns, g_last_desired, g_drawable_ns;
 static int g_recreate;
 static struct { uint64_t n; double t; } g_pres[PRING];
 static VkSurfaceTransformFlagBitsKHR g_pre = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;   // the swapchain's preTransform
-static VkImageView g_sview[MAXIMG];   // the swapchain images as colour attachments (pre-rotation, FSR, the overlay)
+static VkImageView *g_sview;   // the swapchain images as colour attachments (pre-rotation, FSR, the overlay)
 // Device scaling (DM_VK_PRESENT_SCALE=device): a picture scaled up gets a swapchain whose extent is the window's size divided by the picture's scale, so the picture fills
 // it 1:1 (a copy) and the compositor scales the whole buffer to the window: Android's swapchain sets the window's buffer size to imageExtent and its scaling mode to
 // SCALE_TO_WINDOW (libvulkan swapchain.cpp), the same as SurfaceHolder.setFixedSize, so the launcher's views, its layout and the touch mapping (PictureFit.rect, made for the
@@ -652,18 +652,25 @@ static void ovl_draw(VkCommandBuffer cb, unsigned k, uint32_t idx) {
     if (atomic_load(&g_ostate) == 0) { atomic_store(&g_ostate, 1); VLOG("overlay: drawn by the present (DM_VK_OVERLAY=0: the launcher's views)"); }
 }
 
+static void swap_release(void) {   // the queue is idle or the swapchain has never been used
+    for (uint32_t i = 0; i < g_nimg; i++) {
+        if (g_sdone[i]) vk.vkDestroySemaphore(V.dev, g_sdone[i], NULL);
+        if (g_sview[i]) vk.vkDestroyImageView(V.dev, g_sview[i], NULL);
+    }
+    free(g_simg); g_simg = NULL;
+    free(g_sdone); g_sdone = NULL;
+    free(g_sview); g_sview = NULL;
+    g_nimg = 0;
+    if (g_swap) vk.vkDestroySwapchainKHR(V.dev, g_swap, NULL);
+    g_swap = VK_NULL_HANDLE;
+}
+
 static void swap_destroy(int surface_too) {
     if (!V.dev) return;
     vka_queue_idle();
     if (surface_too) for (unsigned k = 0; k < NFRAME; k++) fsr_free(k);   // the window is gone (the queue is idle); a new one makes them at its own size
     for (int i = 0; i < NFRAME; i++) if (g_fr[i].held) { vka_tex_drop(g_fr[i].held); g_fr[i].held = NULL; }
-    for (uint32_t i = 0; i < g_nimg; i++) {
-        vk.vkDestroySemaphore(V.dev, g_sdone[i], NULL); g_sdone[i] = VK_NULL_HANDLE;
-        if (g_sview[i]) { vk.vkDestroyImageView(V.dev, g_sview[i], NULL); g_sview[i] = VK_NULL_HANDLE; }
-    }
-    g_nimg = 0;
-    if (g_swap) vk.vkDestroySwapchainKHR(V.dev, g_swap, NULL);
-    g_swap = VK_NULL_HANDLE;
+    swap_release();
     if (surface_too && g_surf) { vk.vkDestroySurfaceKHR(V.inst, g_surf, NULL); g_surf = VK_NULL_HANDLE; }
 }
 static int swap_create(void) {
@@ -697,7 +704,7 @@ static int swap_create(void) {
         else { g_dev_refused = 1; VRED_ONCE("device scaling: buffer %ux%u outside the surface's %ux%u..%ux%u: the present scales (bilinear)", bw, bh, caps.minImageExtent.width, caps.minImageExtent.height,
                        caps.maxImageExtent.width, caps.maxImageExtent.height); }
     }
-    uint32_t n = caps.minImageCount < 3 ? 3 : caps.minImageCount; if (caps.maxImageCount && n > caps.maxImageCount) n = caps.maxImageCount; if (n > MAXIMG) n = MAXIMG;
+    uint32_t n = caps.minImageCount < 3 ? 3 : caps.minImageCount; if (caps.maxImageCount && n > caps.maxImageCount) n = caps.maxImageCount;
     VkCompositeAlphaFlagBitsKHR ca = caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR :
                                      caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR ? VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR : (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha & -caps.supportedCompositeAlpha);
     VkSwapchainKHR old = g_swap;
@@ -706,19 +713,48 @@ static int swap_create(void) {
         .preTransform = pre, .compositeAlpha = ca, .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE, .oldSwapchain = old};
     if (old) { vka_queue_idle(); }
     VkSwapchainKHR sw; r = vk.vkCreateSwapchainKHR(V.dev, &ci, NULL, &sw);
-    if (old) {
-        for (uint32_t i = 0; i < g_nimg; i++) { vk.vkDestroySemaphore(V.dev, g_sdone[i], NULL); if (g_sview[i]) vk.vkDestroyImageView(V.dev, g_sview[i], NULL); g_sview[i] = VK_NULL_HANDLE; }
-        g_nimg = 0; vk.vkDestroySwapchainKHR(V.dev, old, NULL); g_swap = VK_NULL_HANDLE;
-    }
+    if (old) swap_release();
     if (r) { VRED("vkCreateSwapchainKHR %ux%u format %d: %d", ext.width, ext.height, pick.format, r); return 0; }
-    g_swap = sw; g_swap_fmt = pick.format; g_ext = ext; g_pre = pre; g_sview_fsr = fsr_wanted() || one_pass_wanted() >= 0;
+    g_swap = sw;
+    // The implementation may create more images than minImageCount requested.
+    uint32_t count = 0;
+    r = vk.vkGetSwapchainImagesKHR(V.dev, sw, &count, NULL);
+    if (r || !count) {
+        VRED("swapchain image count: %u (VkResult %d)", count, r);
+        swap_release();
+        return 0;
+    }
+    g_simg = calloc(count, sizeof *g_simg);
+    g_sdone = calloc(count, sizeof *g_sdone);
+    g_sview = calloc(count, sizeof *g_sview);
+    if (!g_simg || !g_sdone || !g_sview) {
+        VRED("swapchain: out of memory for %u images", count);
+        swap_release();
+        return 0;
+    }
+    r = vk.vkGetSwapchainImagesKHR(V.dev, sw, &count, g_simg);
+    if (r || !count) {
+        VRED("swapchain image enumeration: %u (VkResult %d)", count, r);
+        swap_release();
+        return 0;
+    }
+    g_nimg = count;
+    VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (uint32_t i = 0; i < g_nimg; i++) {
+        VkSemaphore sem;
+        r = vk.vkCreateSemaphore(V.dev, &sci, NULL, &sem);
+        if (r) {
+            VRED("swapchain semaphore %u: %d", i, r);
+            swap_release();
+            return 0;
+        }
+        g_sdone[i] = sem;
+    }
+    g_swap_fmt = pick.format; g_ext = ext; g_pre = pre; g_sview_fsr = fsr_wanted() || one_pass_wanted() >= 0;
     if (dev || atomic_load(&g_dev_on)) VLOG("device scaling %s: swapchain %ux%u for the window's %dx%d", dev ? "on" : "off", ext.width, ext.height, g_win_ew, g_win_eh);
     atomic_store(&g_dev_on, dev);
-    g_nimg = MAXIMG; vk.vkGetSwapchainImagesKHR(V.dev, sw, &g_nimg, g_simg);
-    VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     if (rot_rotates(pre) || vka_swap_rb()) rot_ready(pick.format);
     for (uint32_t i = 0; i < g_nimg; i++) {
-        vk.vkCreateSemaphore(V.dev, &sci, NULL, &g_sdone[i]);
         {   // the rotated copy, the FSR passes and the overlay (ovl_draw) draw into the swapchain image
             VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_simg[i], .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = pick.format, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
             if ((r = vk.vkCreateImageView(V.dev, &vi, NULL, &g_sview[i]))) { VRED("swapchain image view %u: %d", i, r); g_sview[i] = VK_NULL_HANDLE; }
@@ -728,7 +764,7 @@ static int swap_create(void) {
     if (V.display_timing && vk.vkGetRefreshCycleDurationGOOGLE) { VkRefreshCycleDurationGOOGLE rc; if (!vk.vkGetRefreshCycleDurationGOOGLE(V.dev, sw, &rc)) g_refresh_ns = rc.refreshDuration; }
     g_last_desired = 0; g_recreate = 0;
     g_refresh_n = 0;
-    VLOG("swapchain %ux%u, %u images, format %d, FIFO, transform %#x (surface %#x%s), refresh %.2f Hz%s", ext.width, ext.height, g_nimg, pick.format, pre, caps.currentTransform,
+    VLOG("swapchain %ux%u, %u images, requested %u, format %d, FIFO, transform %#x (surface %#x%s), refresh %.2f Hz%s", ext.width, ext.height, g_nimg, n, pick.format, pre, caps.currentTransform,
          rot_rotates(pre) ? ": pre-rotated" : rot_rotates(caps.currentTransform) ? ": the compositor rotates" : "", g_refresh_ns ? 1e9 / g_refresh_ns : 0.0,
          V.display_timing ? ", display timing" : "");
     return 1;
