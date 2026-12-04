@@ -292,12 +292,18 @@ static vka_img *g_big[64]; static int g_nbig;   // large images (DM_VK_BIGIMG_MB
 static vka_img *g_lrz_prev;   // the depth image of the last pass that had one (vka_lrz_touch), under g_tmu
 static vka_img *g_linger[32]; static int g_nlinger;   // GPU-drawn images kept past their last texture object (linger_keep below), under g_tmu
 static void linger_prune_locked(void); static void linger_take(vka_img *im);
-static int g_hot_n;   // live promoted dynamic textures polled without mprotect (under g_tmu)
+static int g_hot_n;          // live promoted dynamic textures polled without mprotect (under g_tmu)
+static uint64_t g_hot_poll_bytes;   // sum of active polled spans across promoted hot textures (under g_tmu)
 static void unref_locked(vka_img *im) {
     atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release);
     if (--im->refs) return;
     if (g_lrz_prev == im) g_lrz_prev = NULL;   // (vka_lrz_touch)
-    if (im->hot_dyn) { im->hot_dyn = 0; im->hot_streak = 0; im->hot_quiet = 0; if (g_hot_n > 0) g_hot_n--; }
+    if (im->hot.dyn) {
+        uint64_t sp = vka_hot_span(&im->hot);
+        g_hot_poll_bytes = g_hot_poll_bytes >= sp ? g_hot_poll_bytes - sp : 0;
+        memset(&im->hot, 0, sizeof im->hot);
+        if (g_hot_n > 0) g_hot_n--;
+    }
     if (im->linger) { for (int i = 0; i < g_nlinger; i++) if (g_linger[i] == im) { g_linger[i] = g_linger[--g_nlinger]; break; } im->linger = 0; }   // (an evicted lingering image)
     map_del_im(im);
     if (im->par) {   // a level child: destroyed after its last use, then its reference on the parent let go (the parent's image outlives the child's views' use)
@@ -763,7 +769,23 @@ static int mem_any(const uint8_t *p, uint64_t n) { uint64_t i = 0, v; for (; i +
 static uint64_t g_st_up[4], g_reup, g_reup_unchanged_skip;
 static uint64_t g_hot_promoted, g_hot_demoted, g_hot_polls_skip, g_hot_polls_up, g_wbf_wait_avoided;
 static void img_hot_drop_locked(vka_img *im) {
-    if (im && im->hot_dyn) { im->hot_dyn = 0; im->hot_streak = 0; im->hot_quiet = 0; if (g_hot_n > 0) g_hot_n--; }
+    if (!im) return;
+    if (im->hot.dyn) {
+        uint64_t sp = vka_hot_span(&im->hot);
+        g_hot_poll_bytes = g_hot_poll_bytes >= sp ? g_hot_poll_bytes - sp : 0;
+        if (g_hot_n > 0) g_hot_n--;
+    }
+    memset(&im->hot, 0, sizeof im->hot);
+}
+static void hot_protect_outside(const vka_img *im) {
+    if (!im || !im->mem || !im->L.size) return;
+    if (!im->hot.dyn || im->hot.hi <= im->hot.lo) {
+        nvn_dirty_protect(im->mem, im->L.size);
+        return;
+    }
+    if (im->hot.lo >= VKA_HOT_PAGE) nvn_dirty_protect(im->mem, im->hot.lo);
+    if (im->L.size > im->hot.hi && im->L.size - im->hot.hi >= VKA_HOT_PAGE)
+        nvn_dirty_protect(im->mem + im->hot.hi, im->L.size - im->hot.hi);
 }
 // Time and bytes of uploads from guest memory (deswizzle / row copy into scratch and the copy commands), on the replay thread: the [longframe] line's "texture uploads ... MB / ms"
 // (hle_nvn.c mtl_upload_ns_take, mtl_upload_bytes; stubs that said 0 until 2026-11-03)
@@ -1141,7 +1163,7 @@ static int img_edges_clean(vka_img *im) {
     if (ie <= ia) { r[0][0] = a; r[0][1] = e; r[1][0] = r[1][1] = 0; ia = ie = 0; }
     else { r[0][0] = a; r[0][1] = ia; r[1][0] = ie; r[1][1] = e; }
     uint64_t st = nvn_dirty_now();
-    if (!im->hot_dyn) nvn_dirty_protect(im->mem, im->L.size);
+    hot_protect_outside(im);
     int in_dirty = (ie > ia && nvn_dirty_since_span(im->span, (const void *)ia, ie - ia, im->stamp));
     int h0_bad = (r[0][1] > r[0][0] && ft_hash(r[0][0], r[0][1]) != im->edge_h[0]);
     int h1_bad = (r[1][1] > r[1][0] && ft_hash(r[1][0], r[1][1]) != im->edge_h[1]);
@@ -1187,15 +1209,15 @@ static void img_last_mem_save(vka_img *im, const tex_t *t, int has_override) {
     if (im->last_mem) memcpy(im->last_mem, t->mem, t->L.size);
 }
 static int img_pool_dead(vka_img *im);
-enum { HOT_MAX_BYTES = 4u << 20 };
+enum { HOT_MAX_IMG_BYTES = 16u << 20 };
 static int hot_elig(vka_img *im) {
     return im && im->track && !im->gpu_owned && !im->is_video && !im->vpool && !im->par && !im->nkids &&
-           !im->m.z && !im->rs && im->mem && im->L.size > 0 && im->L.size <= HOT_MAX_BYTES && !img_pool_dead(im) &&
+           !im->m.z && !im->rs && im->mem && im->L.size > 0 && im->L.size <= HOT_MAX_IMG_BYTES && !img_pool_dead(im) &&
            !dm_guest_unmapped((uintptr_t)im->mem, im->L.size);
 }
 static void upload_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   // stamp, protect, then read (nvn_mtl.m pkg_upload): a write during the copy is seen at the next check
     im->stamp = nvn_dirty_now();
-    if (!im->hot_dyn) nvn_dirty_protect(t->mem, t->L.size);
+    hot_protect_outside(im);
     img_edges_take(im);
     if (vka_nan_on()) im->hash = mem_hash(t->mem, t->L.size);
     uint8_t *c = im->vpool ? NULL : gw_content(t->mem, t->L.size, &im->gw_seen);   // (a sparse pool's storage is read through its page table: upload_)
@@ -1227,7 +1249,7 @@ static int upload_rows_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb, 
     uint32_t r0 = (uint32_t)(lo / st), r1 = (uint32_t)((hi + st - 1) / st); if (r1 > by) r1 = by;
     if (r0 >= r1) r0 = 0, r1 = by;
     im->stamp = nvn_dirty_now();
-    if (!im->hot_dyn) nvn_dirty_protect(t->mem, t->L.size);   // stamp, protect, then read (upload_tracked)
+    hot_protect_outside(im);   // stamp, protect, then read (upload_tracked)
     img_edges_take(im);
     img_unchanged_invalidate(im);
     vka_span s; if (!vka_scratch(pitch * (r1 - r0), 16, &s)) return 1;
@@ -1242,7 +1264,7 @@ static int upload_rows_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb, 
 // (within lo..hi) are deswizzled and copied, runs of them through scratch memory, as upload_sparse_parts does. Splatoon Raiders keeps an 8192x8192 BC5 texture (85.3 MiB with its levels)
 // in memory beside data the CPU writes every frame: the whole texture was deswizzled and copied 9-10 times a frame (850 MB, 255 ms) for a few 64 KiB blocks. DM_VK_BANDS=0 = whole
 // texture again. 0 = not such a texture, or content the GPU has pending writes over (the caller uploads all of it)
-static int upload_bands_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb, size_t lo, size_t hi, uint64_t old) {
+static int upload_bands_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb, size_t lo, size_t hi, uint64_t old, int force_range) {
     const nvn_texdesc *d = &t->d; const vka_fmt *f = &im->f;
     if (!VKA_ENV("DM_VK_BANDS", 1) || im->vpool || im->m.z || im->is_video || vka_nan_on() || f->kind >= 3 || d->target == NVN_TEXTURE_TARGET_3D || im->depth > 1 ||
         (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) || im->L.size < (1u << 20)) return 0;
@@ -1251,7 +1273,7 @@ static int upload_bands_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb,
     if ((c = unmapped_content(t))) { free(c); return 0; }
     im->gw_seen = seen;
     im->stamp = nvn_dirty_now();
-    if (!im->hot_dyn) nvn_dirty_protect(t->mem, t->L.size);   // stamp, protect, then read (upload_tracked)
+    hot_protect_outside(im);   // stamp, protect, then read (upload_tracked)
     img_edges_take(im);
     img_unchanged_invalidate(im);
     uint64_t up = 0;
@@ -1271,7 +1293,7 @@ static int upload_bands_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb,
             for (uint32_t k = 0; k < nb; k++) {
                 uint64_t bo = band_bytes ? (uint64_t)k * band_bytes : 0, bl = band_bytes ? (bo < len ? (len - bo < band_bytes ? len - bo : band_bytes) : 0) : len;
                 if (!bl || off + bo + bl <= lo || off + bo >= hi) { bst[k] = 0; continue; }
-                bst[k] = nvn_dirty_since_span(im->span, t->mem + off + bo, bl, old); any |= bst[k];
+                bst[k] = force_range ? 1 : nvn_dirty_since_span(im->span, t->mem + off + bo, bl, old); any |= bst[k];
             }
             if (!any) continue;
             for (uint32_t k = 0, k1; k < nb; k = k1) {
@@ -4546,14 +4568,17 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     int vid_new = vw != vw_seen || ve != ve_seen;
     static int g_wbf_wait; static uint64_t g_wbf_up, g_wbf_waits; int g_wbf_on = VKA_ENV("DM_VK_WB_FOLLOW", 1) != 0; uint64_t done = vka_done();   // g_wbf_wait: a GPU-written linear texture waited for its copy-back in the last scan
     int full_scan = now != seen || vnow != vseen || vid_new;   // (else the scan runs only for the images that waited for a copy-back: vka_wbfollow.h wbf_visit)
-    int hot_prom = VKA_ENV("DM_VK_TEX_HOT_PROMOTE", 4), hot_dem = VKA_ENV("DM_VK_TEX_HOT_DEMOTE", 60);
+    int hot_prom = VKA_ENV("DM_VK_TEX_HOT_PROMOTE", 4), hot_dem = VKA_ENV("DM_VK_TEX_HOT_DEMOTE", 30);
+    int hot_min_pages = VKA_ENV("DM_VK_TEX_HOT_MIN_PAGES", 4);
+    uint64_t hot_max_span = (uint64_t)VKA_ENV("DM_VK_TEX_HOT_MAX_SPAN_KB", 4096) << 10;
+    uint64_t hot_max_poll = (uint64_t)VKA_ENV("DM_VK_TEX_HOT_MAX_POLL_KB", 8192) << 10;
     int wb_skip_clean = VKA_ENV("DM_VK_WB_SKIP_CLEAN", 1) != 0;
     uint64_t cur_fr = vka_frame();
     if (full_scan || g_wbf_wait || g_hot_n > 0) {
         seen = now; vseen = vnow; vw_seen = vw; ve_seen = ve; g_wbf_wait = 0;
         for (int i = 0; i < g_nlive; i++) {
             vka_img *im = g_live[i];
-            if (!wbf_visit(full_scan, im->wbf_waiting) && !im->hot_dyn) continue;
+            if (!wbf_visit(full_scan, im->wbf_waiting) && !im->hot.dyn) continue;
             im->wbf_waiting = 0;   // (set again below while it still waits)
             if (img_pool_dead(im)) { img_hot_drop_locked(im); continue; }
             if (!im->is_video && im->mem && im->vep != ve) {
@@ -4607,26 +4632,48 @@ void vka_tex_prepare(VkCommandBuffer cb) {
             int wbf = im->gpu_owned;   // (counted below once its pages were found written: DM_VK_WB_FOLLOW's line)
             uint64_t size = im->L.size;
             if (!im->span) im->span = nvn_dirty_span(im->mem, size);
-            // Promoted hot-texture path: polled via fast memcmp/hash without re-arming mprotect traps
-            if (im->hot_dyn) {
+            // Promoted hot-texture path: polled over [hot.lo, hot.hi) without re-arming mprotect traps on hot pages
+            if (im->hot.dyn) {
                 if (wbf || hot_prom <= 0 || !hot_elig(im)) {
                     img_hot_drop_locked(im);
                     if (im->span) { im->stamp = nvn_dirty_now(); nvn_dirty_protect(im->mem, size); img_edges_take(im); }
                     continue;
                 }
+                int rows = VKA_ENV("DM_VK_ROWS", 1);
+                uint64_t hspan = vka_hot_span(&im->hot);
+                int ext_dirty = (im->hot.lo > 0 || im->hot.hi < size) && im->span &&
+                                nvn_dirty_since_span(im->span, im->mem, size, im->stamp);
                 int changed = gw_has_pending(im->mem, size);
-                if (!changed) {
-                    if (unchanged_skip_elig(im) && im->last_mem && im->last_mem_sz == size) {
+                if (ext_dirty) {
+                    size_t elo = 0, ehi = 0;
+                    if (nvn_dirty_bounds_since(im->span, im->mem, size, im->stamp, &elo, &ehi) && ehi > elo) {
+                        uint64_t delta = 0;
+                        int er = vka_hot_expand(&im->hot, elo, ehi, size, hot_max_span, g_hot_poll_bytes, hot_max_poll, &delta);
+                        if (er < 0) {
+                            img_hot_drop_locked(im); g_hot_demoted++;
+                            tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
+                            if (rows && upload_rows_tracked(im, &t, cb, elo, ehi)) {}
+                            else if (upload_bands_tracked(im, &t, cb, elo, ehi, im->stamp, 0)) {}
+                            else upload_tracked(im, &t, cb);
+                            g_reup++;
+                            continue;
+                        }
+                        g_hot_poll_bytes += delta;
+                        hspan = vka_hot_span(&im->hot);
+                        changed = 1;
+                    }
+                }
+                if (!changed && hspan) {
+                    if (im->hot.lo == 0 && im->hot.hi == size && unchanged_skip_elig(im) && im->last_mem && im->last_mem_sz == size) {
                         changed = memcmp(im->last_mem, im->mem, size) != 0;
                     } else {
-                        uint64_t h = mem_hash(im->mem, size);
-                        changed = h != im->hot_hash;
-                        if (changed) im->hot_hash = h;
+                        uint64_t h = mem_hash(im->mem + im->hot.lo, hspan);
+                        changed = h != im->hot.hash;
+                        if (changed) im->hot.hash = h;
                     }
                 }
                 if (!changed) {
-                    if (cur_fr != im->hot_last_fr) { im->hot_last_fr = cur_fr; im->hot_quiet++; }
-                    if (hot_dem > 0 && im->hot_quiet >= (uint16_t)hot_dem) {
+                    if (vka_hot_note_quiet(&im->hot, cur_fr, hot_dem)) {
                         img_hot_drop_locked(im); g_hot_demoted++;
                         im->stamp = nvn_dirty_now(); nvn_dirty_protect(im->mem, size); img_edges_take(im);
                     } else {
@@ -4634,30 +4681,23 @@ void vka_tex_prepare(VkCommandBuffer cb) {
                     }
                     continue;
                 }
-                im->hot_quiet = 0; im->hot_last_fr = cur_fr;
+                im->hot.quiet = 0; im->hot.last_fr = cur_fr;
                 tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
-                upload_tracked(im, &t, cb);
-                if (unchanged_skip_elig(im) && im->last_mem) im->hot_hash = mem_hash(im->mem, size);
+                size_t plo = (size_t)im->hot.lo, phi = (size_t)im->hot.hi;
+                if (rows && upload_rows_tracked(im, &t, cb, plo, phi)) {}
+                else if (upload_bands_tracked(im, &t, cb, plo, phi, im->stamp, 1)) {}
+                else upload_tracked(im, &t, cb);
+                im->hot.hash = mem_hash(im->mem + im->hot.lo, vka_hot_span(&im->hot));
                 g_hot_polls_up++; g_reup++;
                 continue;
             }
             if (!nvn_dirty_since_span(im->span, im->mem, size, im->stamp)) continue;
-            if (hot_prom > 0 && !wbf && hot_elig(im)) {
-                if (cur_fr != im->hot_last_fr) {
-                    im->hot_streak = (im->hot_last_fr && cur_fr <= im->hot_last_fr + 2) ? (uint8_t)(im->hot_streak + 1) : 1;
-                    im->hot_last_fr = cur_fr;
-                }
-                if (im->hot_streak >= (uint8_t)hot_prom) {
-                    im->hot_dyn = 1; im->hot_quiet = 0; g_hot_n++; g_hot_promoted++;
-                    im->hot_hash = mem_hash(im->mem, size);
-                }
-            }
             if (img_edges_clean(im)) continue;
             size_t lo, hi;
             if (!nvn_dirty_bounds_since(im->span, im->mem, size, im->stamp, &lo, &hi)) continue;
             if (!wbf && unchanged_skip_elig(im) && im->last_mem && im->last_mem_sz == size && !gw_has_pending(im->mem, size)) {
                 uint64_t st = nvn_dirty_now();
-                if (!im->hot_dyn) nvn_dirty_protect(im->mem, size);
+                nvn_dirty_protect(im->mem, size);
                 if (memcmp(im->last_mem, im->mem, size) == 0) {
                     im->stamp = st;
                     img_edges_take(im);
@@ -4665,12 +4705,21 @@ void vka_tex_prepare(VkCommandBuffer cb) {
                     continue;
                 }
             }
+            if (hot_prom > 0 && !wbf && hot_elig(im)) {
+                if (vka_hot_record_fault(&im->hot, cur_fr, lo, hi, size, hot_prom, (uint32_t)(hot_min_pages > 0 ? hot_min_pages : 1),
+                                         hot_max_span, g_hot_poll_bytes, hot_max_poll)) {
+                    uint64_t hspan = vka_hot_span(&im->hot);
+                    g_hot_poll_bytes += hspan;
+                    g_hot_n++; g_hot_promoted++;
+                    im->hot.hash = mem_hash(im->mem + im->hot.lo, hspan);
+                }
+            }
             tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
             if (wbf) { uint64_t k = ++g_wbf_up; if (k <= 4 || !(k & (k - 1))) VLOG("texture serial %llu %ux%u format %#x: the CPU wrote it after its copy-back, its written part uploaded (%llu so far; %llu scans waited for a copy-back; DM_VK_WB_FOLLOW=0 turns this off)",
                                                                          (unsigned long long)im->serial, im->w, im->h, im->d.format, (unsigned long long)k, (unsigned long long)g_wbf_waits); }
             int rows = VKA_ENV("DM_VK_ROWS", 1);
             if (rows && upload_rows_tracked(im, &t, cb, lo, hi)) continue;
-            if (upload_bands_tracked(im, &t, cb, lo, hi, im->stamp)) { if (g_reup++ < 8) VLOG("texture serial %llu %ux%u format %#x: the bands of its storage that changed re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format); continue; }
+            if (upload_bands_tracked(im, &t, cb, lo, hi, im->stamp, 0)) { if (g_reup++ < 8) VLOG("texture serial %llu %ux%u format %#x: the bands of its storage that changed re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format); continue; }
             upload_tracked(im, &t, cb);
             if (g_reup++ < 8) VLOG("texture serial %llu %ux%u format %#x flags %#x target %d: its storage changed, re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format, im->d.flags, im->d.target);
         }
@@ -4685,8 +4734,8 @@ void vka_tex_prepare(VkCommandBuffer cb) {
                         (unsigned long long)fr, (unsigned long long)d, (double)d / (double)(fr - uc_fr), (unsigned long long)g_reup_unchanged_skip);
             uint64_t dhp = g_hot_promoted - hp_prev, dhd = g_hot_demoted - hd_prev, dhps = g_hot_polls_skip - hps_prev, dhpu = g_hot_polls_up - hpu_prev, dwb = g_wbf_wait_avoided - wb_prev;
             if (dhp || dhd || dhps || dhpu || dwb || g_hot_n)
-                VLOG("hot texture tracking (f%llu): active %d, promoted %llu, demoted %llu, polls skipped %llu, polls uploaded %llu, clean wb waits avoided %llu",
-                     (unsigned long long)fr, g_hot_n, (unsigned long long)dhp, (unsigned long long)dhd,
+                VLOG("hot texture tracking (f%llu): active %d (%llu KiB), promoted %llu, demoted %llu, polls skipped %llu, polls uploaded %llu, clean wb waits avoided %llu",
+                     (unsigned long long)fr, g_hot_n, (unsigned long long)(g_hot_poll_bytes >> 10), (unsigned long long)dhp, (unsigned long long)dhd,
                      (unsigned long long)dhps, (unsigned long long)dhpu, (unsigned long long)dwb);
             uc_fr = fr; uc_prev = g_reup_unchanged_skip;
             hp_prev = g_hot_promoted; hd_prev = g_hot_demoted; hps_prev = g_hot_polls_skip; hpu_prev = g_hot_polls_up; wb_prev = g_wbf_wait_avoided;
