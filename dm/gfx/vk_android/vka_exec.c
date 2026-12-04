@@ -1922,32 +1922,30 @@ static int mdi_rest(uint32_t op, const void *a, uint32_t size) {   // (a multi-d
     if (op == OP_DRAW_IDX) { if (size - 8 < sizeof(p_draw_idx)) return 0; const p_draw_idx *d = a; return d->mdi_cnt && d->mdi_i > 0 && d->mdi_n && d->mdi_stride; }
     return 0;
 }
-// Bounded pass look-ahead for TBDR store-op optimizations (STORE_OP_DONT_CARE from trailing discards,
+// Bounded pass look-ahead for TBDR store-op optimizations (STORE_OP_DONT_CARE from trailing discards/overwrites,
 // and VK_ATTACHMENT_STORE_OP_NONE for read-only depth/stencil passes). Strictly conservative: any
 // packet boundary, mid-pass chunk split, unknown op, or write ambiguity falls back to STORE.
-static int scan_view_same(const view_t *a, const view_t *b) {
-    return a->set_levels == b->set_levels && a->set_layers == b->set_layers && a->set_format == b->set_format &&
-           (!a->set_levels || (a->base_level == b->base_level && a->nlevels == b->nlevels)) &&
-           (!a->set_layers || (a->min_layer == b->min_layer && a->nlayers == b->nlayers)) &&
-           (!a->set_format || a->format == b->format);
-}
-static int scan_rt_same(const p_set_rt *a, const p_set_rt *b) {
-    if (a->n != b->n || a->depth != b->depth || !!a->has_dview != !!b->has_dview || (a->has_dview && !scan_view_same(&a->dview, &b->dview))) return 0;
-    for (int i = 0; i < a->n && i < 8; i++) {
-        if (a->color[i] != b->color[i] || !!a->has_cview[i] != !!b->has_cview[i]) return 0;
-        if (a->color[i] && a->has_cview[i] && !scan_view_same(&a->cview[i], &b->cview[i])) return 0;
-    }
-    return 1;
+static void scan_mark_clear_tex(vka_pass_hints *out, const p_clear_tex *ct) {
+    if (!ct->tex || ct->has_view || (ct->mask & 0xfu) != 0xfu || ct->tex->d.levels > 1 || ct->tex->L.layers > 1 ||
+        ct->r.xoffset > 0 || ct->r.yoffset > 0 || ct->r.zoffset != 0 || ct->r.width <= 0 || ct->r.height <= 0 ||
+        (int64_t)ct->r.xoffset + ct->r.width < ct->tex->d.width || (int64_t)ct->r.yoffset + ct->r.height < ct->tex->d.height)
+        return;
+    for (int ci = 0; ci < S.rt.n && ci < 8; ci++)
+        if (S.rt.color[ci] && !S.rt.has_cview[ci] && S.rt.color[ci]->serial == ct->tex->serial)
+            out->store_dc_color |= (uint8_t)(1u << ci);
 }
 static void tbdr_pass_scan(const uint8_t *p) {
     vka_pass_hints out = {0};
     int disc_on = VKA_ENV("DM_VK_DISCARD_OPS", 1) != 0;
     int store_dc_on = VKA_ENV("DM_VK_TBDR_STORE_DC", 1) != 0;
     int store_none_on = V.has_store_op_none && VKA_ENV("DM_VK_DS_STORE_NONE", 1) != 0;
-    if (!S.has_rt || g_nxret > 0 || (!disc_on && !store_dc_on && !store_none_on)) {
+    if (!S.has_rt || (!disc_on && !store_dc_on && !store_none_on)) {
         vka_rp_set_hints(&out);
         return;
     }
+    const uint8_t *ret[17]; int nret = g_nxret;
+    if (nret > 16) nret = 16;
+    if (nret > 0) memcpy(ret, g_xret, sizeof(ret[0]) * (size_t)nret);
     ds_st ds = S.d.ds;
     chmask_st chmask = S.d.chmask;
     p_scissor cur_sc = S.sc;
@@ -1955,19 +1953,32 @@ static void tbdr_pass_scan(const uint8_t *p) {
     uint32_t st_wm0 = S.d.st_wmask[0], st_wm1 = S.d.st_wmask[1];
     uint8_t rast_disc = S.d.rast_discard;
     uint64_t draws_in = g_stat_draws - g_chunk_d0;
-    int pass_ended = 0, post_ops = 0, clean_end = 0;
+    int pass_ended = 0, post_ops = 0, clean_end = 0, saw_bar = 0;
     int d_wrote = 0, s_wrote = 0, d_read = 0, s_read = 0;
     uint8_t c_wrote = 0;
     p_set_rt post_rt = S.rt;
     for (int guard = 0; guard < 4096; guard++) {
         op_hdr h; memcpy(&h, p, sizeof h);
         const void *a = p + 8;
-        if (h.op == OP_END || h.op == OP_CALL) break;   // packet boundary or nested command buffer: conservative abort
+        if (h.op == OP_END) {
+            if (nret > 0) { p = ret[--nret]; continue; }
+            break;
+        }
+        if (h.op == OP_CALL) {
+            if (nret < 16 && h.size >= 16) {
+                uint64_t t; memcpy(&t, a, 8);
+                ret[nret++] = p + h.size;
+                p = (const uint8_t *)(uintptr_t)t;
+                continue;
+            }
+            break;
+        }
         if (h.op == OP_JUMP) { memcpy(&p, a, 8); continue; }
         if (h.size < 8) break;
         if (!pass_ended) {
             switch (h.op) {
             case OP_DRAW: case OP_DRAW_IDX:
+                if (saw_bar) { guard = 4096; break; }
                 draws_in++;
                 if (g_chunk_pass > 0 && draws_in >= (uint64_t)g_chunk_pass) { guard = 4096; break; }   // mid-pass chunk split may end pass early
                 if (!rast_disc) {
@@ -1993,19 +2004,41 @@ static void tbdr_pass_scan(const uint8_t *p) {
             }
             case OP_RAST_DISCARD: rast_disc = ((const p_rast_discard *)a)->on != 0; break;
             case OP_SCISSOR: cur_sc = *(const p_scissor *)a; has_sc = 1; break;
-            case OP_CLEAR_DS: d_wrote = 1; s_wrote = 1; break;
+            case OP_CLEAR_DS:
+                if (saw_bar) {
+                    const p_clear_ds *cd = a;
+                    int full_sc = !has_sc || (cur_sc.x <= 0 && cur_sc.y <= 0 && cur_sc.w > 0 && cur_sc.h > 0 && S.rt.depth &&
+                                              (int64_t)cur_sc.x + cur_sc.w >= S.rt.depth->d.width && (int64_t)cur_sc.y + cur_sc.h >= S.rt.depth->d.height);
+                    if (store_dc_on && full_sc && S.rt.depth && !S.rt.has_dview) {
+                        if (cd->depth_mask) out.store_dc_ds |= 1u;
+                        if ((cd->stencil_mask & 0xff) == 0xff) out.store_dc_ds |= 2u;
+                    }
+                    pass_ended = 1; clean_end = 1;
+                } else { d_wrote = 1; s_wrote = 1; }
+                break;
             case OP_CLEAR_COLOR: {
                 const p_clear_color *cc = a;
-                if (cc->index >= 0 && cc->index < S.rt.n && cc->index < 8) c_wrote |= (uint8_t)(1u << cc->index);
+                if (saw_bar) {
+                    if (store_dc_on && cc->index >= 0 && cc->index < S.rt.n && cc->index < 8 && S.rt.color[cc->index] && (cc->mask & 0xfu) == 0xfu && !S.rt.has_cview[cc->index]) {
+                        const tex_t *pt = S.rt.color[cc->index];
+                        int full_sc = !has_sc || (cur_sc.x <= 0 && cur_sc.y <= 0 && cur_sc.w > 0 && cur_sc.h > 0 &&
+                                                  (int64_t)cur_sc.x + cur_sc.w >= pt->d.width && (int64_t)cur_sc.y + cur_sc.h >= pt->d.height);
+                        if (full_sc) out.store_dc_color |= (uint8_t)(1u << cc->index);
+                    }
+                    pass_ended = 1; clean_end = 1;
+                } else if (cc->index >= 0 && cc->index < S.rt.n && cc->index < 8) c_wrote |= (uint8_t)(1u << cc->index);
                 break;
             }
+            case OP_BARRIER:
+                saw_bar = 1;
+                break;
             case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM:
             case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1: case OP_BIND_UBO:
             case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP:
             case OP_BIND_IMG: case OP_POLY_OFFSET: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_BLEND_COLOR:
             case OP_DEPTH_CLAMP: case OP_TF_BIND: case OP_TF_STATE: case OP_VP_SWIZZLE: case OP_PRIM_RESTART:
             case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_COPY_STRIDE: case OP_REPORT_COUNTER: case OP_RESET_COUNTER:
-            case OP_FENCE_SYNC: case OP_SIGNAL_EVENT: case OP_BEGIN:
+            case OP_FENCE_SYNC: case OP_SIGNAL_EVENT: case OP_BEGIN: case OP_UPDATE_UB:
                 break;
             case OP_DISCARD_COLOR: {
                 const p_discard_color *dc = a;
@@ -2018,21 +2051,23 @@ static void tbdr_pass_scan(const uint8_t *p) {
                 pass_ended = 1; clean_end = 1;
                 break;
             case OP_SET_RT:
-                // Only inspect post-pass clears when OP_SET_RT switches away from S.rt so vka_rp_prep_clear closes this pass
                 post_rt = *(const p_set_rt *)a;
                 pass_ended = 1; clean_end = 1;
-                if (scan_rt_same(&S.rt, &post_rt)) guard = 4096;
+                break;
+            case OP_CLEAR_TEX:
+                pass_ended = 1; clean_end = 1;
+                if (store_dc_on) scan_mark_clear_tex(&out, (const p_clear_tex *)a);
                 break;
             case OP_DISPATCH: case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T:
-            case OP_CLEAR_TEX: case OP_CLEAR_BUF: case OP_DLSS: case OP_WAIT_EVENT: case OP_WAIT_SYNC:
+            case OP_CLEAR_BUF: case OP_DLSS: case OP_WAIT_EVENT: case OP_WAIT_SYNC:
                 pass_ended = 1; clean_end = 1; guard = 4096;   // pass ends cleanly here, but next op may read attachments
                 break;
             default:
-                guard = 4096;   // OP_BARRIER, OP_UPDATE_UB, OP_RENDER_COND, unknown -> conservative abort
+                guard = 4096;   // OP_RENDER_COND, unknown -> conservative abort
                 break;
             }
         } else {
-            if (++post_ops > 16) break;
+            if (++post_ops > 128) break;
             if (h.op == OP_DISCARD_COLOR) {
                 const p_discard_color *dc = a;
                 if (disc_on && dc->index >= 0 && dc->index < post_rt.n && dc->index < 8 && post_rt.color[dc->index]) {
@@ -2044,7 +2079,6 @@ static void tbdr_pass_scan(const uint8_t *p) {
                 if (disc_on && post_rt.depth && S.rt.depth && post_rt.depth->serial == S.rt.depth->serial) out.store_dc_ds = 3;
             } else if (h.op == OP_SET_RT) {
                 post_rt = *(const p_set_rt *)a;
-                if (scan_rt_same(&S.rt, &post_rt)) break;
             } else if (h.op == OP_SCISSOR) {
                 cur_sc = *(const p_scissor *)a;
                 has_sc = 1;
@@ -2067,12 +2101,21 @@ static void tbdr_pass_scan(const uint8_t *p) {
                             if (S.rt.color[ci] && !S.rt.has_cview[ci] && S.rt.color[ci]->serial == pt->serial) out.store_dc_color |= (uint8_t)(1u << ci);
                     }
                 }
+            } else if (h.op == OP_CLEAR_TEX && store_dc_on) {
+                scan_mark_clear_tex(&out, (const p_clear_tex *)a);
             } else if (h.op == OP_VIEWPORTS || h.op == OP_DEPTH_RANGE || h.op == OP_BIND_STATE || h.op == OP_BIND_PROGRAM ||
-                       h.op == OP_STENCIL || h.op == OP_BLEND_COLOR || h.op == OP_DEPTH_CLAMP || h.op == OP_POLY_OFFSET ||
-                       h.op == OP_BEGIN || h.op == OP_FENCE_SYNC || h.op == OP_SIGNAL_EVENT) {
-                // Pure state/sync ops between passes: cannot read attachments, continue bounded scan
+                       h.op == OP_BIND_VATTR || h.op == OP_BIND_VSTREAM || h.op == OP_BIND_VBUF || h.op == OP_BIND_VBUF1 ||
+                       h.op == OP_BIND_UBO || h.op == OP_BIND_UBO_SMALL || h.op == OP_BIND_SSBO || h.op == OP_BIND_TEX ||
+                       h.op == OP_BIND_TEX1 || h.op == OP_BIND_SAMP || h.op == OP_BIND_IMG || h.op == OP_POLY_OFFSET ||
+                       h.op == OP_SET_TEX_POOL || h.op == OP_SET_SAMP_POOL || h.op == OP_BLEND_COLOR || h.op == OP_DEPTH_CLAMP ||
+                       h.op == OP_STENCIL || h.op == OP_TF_BIND || h.op == OP_TF_STATE || h.op == OP_VP_SWIZZLE ||
+                       h.op == OP_PRIM_RESTART || h.op == OP_ALPHA_REF || h.op == OP_PUSH_CONST || h.op == OP_COPY_STRIDE ||
+                       h.op == OP_REPORT_COUNTER || h.op == OP_RESET_COUNTER || h.op == OP_FENCE_SYNC || h.op == OP_SIGNAL_EVENT ||
+                       h.op == OP_BEGIN || h.op == OP_RAST_DISCARD || h.op == OP_BARRIER || h.op == OP_UPDATE_UB ||
+                       h.op == OP_CLEAR_BUF || h.op == OP_COPY_B2B) {
+                // Pure state, descriptor binding, UBO/buffer, counter, or barrier ops between passes: cannot read attachments
             } else {
-                break;   // draw, dispatch, copy, barrier, unknown -> stop immediately
+                break;   // draw, dispatch, texture/image copy, DLSS, conditional render, wait, unknown -> stop immediately
             }
         }
         p += h.size;
@@ -2104,7 +2147,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_END: case OP_BEGIN: case OP_JUMP: case OP_CALL: case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_FENCE_SYNC: case OP_RENDER_COND: case OP_RESET_COUNTER: case OP_WAIT_EVENT: case OP_WAIT_SYNC:
         case OP_SCISSOR: case OP_COPY_STRIDE: case OP_UPDATE_UB: case OP_DRAW: case OP_DRAW_IDX: break;
         case OP_SET_RT: if (g_cb && !vka_pass_keep()) vka_rp_end(); else if (g_cb) vka_rp_set_rt((const p_set_rt *)a); break;
-        case OP_BARRIER: if (g_cb) { int32_t bits; memcpy(&bits, a, 4); bar_kept = vka_rp_game_barrier((uint32_t)bits); if (!bar_kept) vka_rp_end(); }
+        case OP_BARRIER: if (g_cb && vka_rp_is_open()) { int32_t bits; memcpy(&bits, a, 4); bar_kept = vka_rp_game_barrier((uint32_t)bits); if (!bar_kept) vka_rp_end(); }
                          if (vka_memu_on()) { vka_memu_bar_met(bar_kept); if (!bar_kept) g_memu_cover = 0; }   // (the batch's entries past a barrier not taken in the pass go: vka_memu_draw.inc)
                          break;
         case OP_CLEAR_COLOR: case OP_CLEAR_DS: break;   // the pass is ended by the next draw over other targets, or the clear (vka_rp_clear)
