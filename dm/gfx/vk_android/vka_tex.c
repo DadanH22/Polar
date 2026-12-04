@@ -279,12 +279,14 @@ static void img_unchanged_invalidate(vka_img *im) {
     im->last_mem_sz = 0;
     if (im->last_lin) { free(im->last_lin); im->last_lin = NULL; }
     im->last_lin_sz = 0;
+    if (im->reg_cache) vka_reg_clear(im->reg_cache);
 }
 static _Atomic int g_bc_dirty_n;   // live uncompressed block-storage images with pending deferred BC alias flushes
 static void img_destroy(void *arg) {
     vka_img *im = arg;
     if (im->bc_dirty) { im->bc_dirty = 0; atomic_fetch_sub_explicit(&g_bc_dirty_n, 1, memory_order_relaxed); }
     img_unchanged_invalidate(im);
+    if (im->reg_cache) { vka_reg_free(im->reg_cache); free(im->reg_cache); im->reg_cache = NULL; }
     if (im->par) {   // a level child: its views only (the image and its memory are its parent's)
         for (view_ent *v = im->views, *n; v; v = n) { n = v->next; vk.vkDestroyImageView(V.dev, v->v, NULL); free(v); }
         free(im->snap); free(im); return; }
@@ -790,7 +792,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
 enum { ST_ZERO, ST_FILL, ST_TRACK, ST_SPARSE };
 int nvn_flushed(const void *p, uint64_t n);   // hle_nvn.c
 static int mem_any(const uint8_t *p, uint64_t n) { uint64_t i = 0, v; for (; i + 8 <= n; i += 8) { memcpy(&v, p + i, 8); if (v) return 1; } for (; i < n; i++) if (p[i]) return 1; return 0; }
-static uint64_t g_st_up[4], g_reup, g_reup_unchanged_skip;
+static uint64_t g_st_up[4], g_reup, g_reup_unchanged_skip, g_reg_coalesced;
 static uint64_t g_reup_diag_n, g_reup_small, g_reup_comp_flag, g_reup_wbf_cnt, g_reup_bytes_cnt;
 static uint64_t g_hot_promoted, g_hot_demoted, g_hot_polls_skip, g_hot_polls_up, g_wbf_wait_avoided;
 static void img_hot_drop_locked(vka_img *im) {
@@ -3252,7 +3254,33 @@ void mtl_tex_write_region(const tex_t *t, unsigned level, unsigned layer0, const
         pthread_mutex_unlock(&g_tmu);
         return;
     }
+    int reg_dedup = VKA_ENV("DM_VK_TEX_REG_DEDUP", 1) != 0;
     for (int z = 0; z < nz; z++) {
+        uint32_t layer = layer0 + (unsigned)(r->zoffset + z);
+        if (reg_dedup) {
+            int match = -1;
+            for (int i = g_nreg_writes - 1; i >= 0; i--) {
+                const tex_region_write_t *p = &g_reg_writes[i];
+                if (p->im != im || p->level != level || p->layer != layer || p->z != 0) continue;
+                if (p->x == r->xoffset && p->y == r->yoffset && p->w == (uint32_t)r->width && p->h == (uint32_t)r->height && p->size == slice_bytes) {
+                    match = i;
+                    break;
+                }
+                int64_t ax0 = p->x, ay0 = p->y, ax1 = ax0 + p->w, ay1 = ay0 + p->h;
+                int64_t bx0 = r->xoffset, by0 = r->yoffset, bx1 = bx0 + r->width, by1 = by0 + r->height;
+                if (ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1) break;   // partial overlap: preserve order
+            }
+            if (match >= 0) {
+                uint8_t *dst = g_reg_writes[match].data;
+                for (uint32_t y = 0; y < by; y++) {
+                    memcpy(dst + (size_t)y * row_bytes,
+                           src + (size_t)z * src_img + (size_t)y * src_row,
+                           row_bytes);
+                }
+                g_reg_coalesced++;
+                continue;
+            }
+        }
         uint8_t *data = malloc(slice_bytes);
         if (!data) {
             // the storage holds the write; the next prepare re-reads all of it. Slices queued before this one stay queued: they are copied first and the re-upload follows
@@ -3272,7 +3300,7 @@ void mtl_tex_write_region(const tex_t *t, unsigned level, unsigned layer0, const
         g_reg_writes[g_nreg_writes++] = (tex_region_write_t){
             .im = im,
             .level = level,
-            .layer = layer0 + (unsigned)(r->zoffset + z),
+            .layer = layer,
             .x = r->xoffset,
             .y = r->yoffset,
             .z = 0,
@@ -4480,6 +4508,18 @@ void vka_tex_prepare(VkCommandBuffer cb) {
                     unref_locked(im);
                     continue;
                 }
+            } else if (!lin_elig && VKA_ENV("DM_VK_TEX_UNCHANGED_SKIP", 1) && VKA_ENV("DM_VK_TEX_REG_DEDUP", 1) &&
+                       !im->bc_alias && !im->bc_has_alias && !im->m.z && !im->rs && im->samples == 1 &&
+                       w->size > 0 && w->size <= unchanged_skip_max_bytes()) {
+                uint64_t h1 = 0, h2 = 0;
+                vka_reg_hash(w->data, w->size, &h1, &h2);
+                if (!im->reg_cache) im->reg_cache = calloc(1, sizeof *im->reg_cache);
+                if (im->reg_cache && vka_reg_check_and_update(im->reg_cache, w->level, w->layer, w->x, w->y, w->z, w->w, w->h, (uint32_t)w->size, h1, h2)) {
+                    g_reup_unchanged_skip++;
+                    free(w->data);
+                    unref_locked(im);
+                    continue;
+                }
             }
             vka_span s;
             if (vka_scratch(w->size, 16, &s)) {
@@ -4773,15 +4813,17 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         }
     }
     {
-        static uint64_t uc_fr, uc_prev, hp_prev, hd_prev, hps_prev, hpu_prev, wb_prev;
+        static uint64_t uc_fr, uc_prev, rc_coalesce_prev, hp_prev, hd_prev, hps_prev, hpu_prev, wb_prev;
         static uint64_t rn_prev, rs_prev, rc_prev, rw_prev, rb_prev;
         uint64_t fr = vka_frame();
         if (!uc_fr) uc_fr = fr ? fr : 1;
         else if (fr >= uc_fr + 300) {
             double df = (double)(fr - uc_fr);
             uint64_t d = g_reup_unchanged_skip - uc_prev;
-            if (d) VLOG("micro texture re-uploads (f%llu): unchanged re-uploads skipped %llu (%.1f/frame, total %llu; DM_VK_TEX_UNCHANGED_SKIP=0 to disable)",
-                        (unsigned long long)fr, (unsigned long long)d, (double)d / df, (unsigned long long)g_reup_unchanged_skip);
+            uint64_t drc = g_reg_coalesced - rc_coalesce_prev;
+            if (d || drc) VLOG("micro texture re-uploads (f%llu): unchanged re-uploads skipped %llu (%.1f/frame, total %llu; region coalesced %llu; DM_VK_TEX_UNCHANGED_SKIP=0 to disable)",
+                               (unsigned long long)fr, (unsigned long long)d, (double)d / df, (unsigned long long)g_reup_unchanged_skip, (unsigned long long)drc);
+            uc_prev = g_reup_unchanged_skip; rc_coalesce_prev = g_reg_coalesced;
             uint64_t drn = g_reup_diag_n - rn_prev;
             if (drn >= (uint64_t)(10.0 * df)) {
                 VLOG("texture re-uploads (f%llu): %.1f/frame (%.2f MB/frame; <=%lluKiB %.1f, comp_flag %.1f, wb_follow %.1f, unchanged_skip %.1f)",
